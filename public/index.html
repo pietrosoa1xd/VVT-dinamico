@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#171522">
+  <title>VTT Dinâmico</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/socket.io/socket.io.js" defer></script>
+  <script src="/board-camera.js" defer></script>
+  <script src="/invite-url.js" defer></script>
+  <script src="/vision.js" defer></script>
+  <script src="/renderer.js" defer></script>
+</head>
+<body data-theme="dark">
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="VTT Dinâmico, início">
+      <span class="brand-mark" aria-hidden="true">✦</span>
+      <span>VTT <strong>Dinâmico</strong></span>
+    </a>
+    <div class="topbar-actions">
+      <span id="connection-badge" class="connection-badge"><span class="status-dot"></span><span>Conectando</span></span>
+      <button id="theme-toggle" class="icon-button" type="button" aria-label="Alternar tema claro e escuro" title="Alternar tema">◐</button>
+    </div>
+  </header>
+
+  <main>
+    <section id="lobby-screen" class="lobby-layout">
+      <div class="lobby-intro">
+        <p class="eyebrow">MESA VIRTUAL PARA RPG</p>
+        <h1>Uma mesa.<br><span>Muitas aventuras.</span></h1>
+        <p class="intro-copy">Crie uma sala no aplicativo desktop ou entre pelo navegador. O mapa e as jogadas são compartilhados em tempo real.</p>
+        <div class="feature-note"><span aria-hidden="true">⌁</span><span>Sem conta e sem banco de dados. A mesa fica na memória do computador do Mestre.</span></div>
+      </div>
+
+      <div class="lobby-cards">
+        <section class="card form-card" aria-labelledby="join-heading">
+          <div class="card-heading">
+            <div><p class="eyebrow">JOGADORES</p><h2 id="join-heading">Entrar na mesa</h2></div>
+            <span class="card-icon" aria-hidden="true">↗</span>
+          </div>
+          <form id="join-form">
+            <label for="join-name">Seu nome</label>
+            <input id="join-name" name="name" maxlength="16" autocomplete="nickname" placeholder="Até 16 caracteres" required>
+            <label for="join-room">ID da sala</label>
+            <input id="join-room" name="roomId" maxlength="12" autocomplete="off" placeholder="Ex.: A1B2C3D4E5F6" required>
+            <label for="join-password">Senha <span class="label-hint">se a mesa tiver</span></label>
+            <input id="join-password" name="password" type="password" maxlength="64" autocomplete="current-password" placeholder="Senha da sala">
+            <button class="primary-button" type="submit">Entrar na sala <span aria-hidden="true">→</span></button>
+          </form>
+        </section>
+
+        <section id="create-card" class="card form-card create-card" aria-labelledby="create-heading">
+          <div class="card-heading">
+            <div><p class="eyebrow">MESTRE</p><h2 id="create-heading">Abrir uma mesa</h2></div>
+            <span class="card-icon" aria-hidden="true">✧</span>
+          </div>
+          <form id="create-form">
+            <label for="master-name">Seu nome</label>
+            <input id="master-name" name="name" maxlength="16" autocomplete="nickname" placeholder="Até 16 caracteres" required>
+            <label for="create-password">Senha da sala <span class="label-hint">opcional</span></label>
+            <input id="create-password" name="password" type="password" maxlength="64" autocomplete="new-password" placeholder="Mínimo 4 caracteres">
+            <button id="create-room-button" class="secondary-button" type="submit">Criar sala <span aria-hidden="true">✦</span></button>
+          </form>
+          <p id="desktop-hint" class="small-note">A criação de salas está disponível no aplicativo desktop.</p>
+        </section>
+      </div>
+
+      <aside class="connection-card card" aria-labelledby="connection-heading">
+        <div class="connection-title"><span class="connection-icon" aria-hidden="true">⌖</span><div><p class="eyebrow">CONEXÃO</p><h2 id="connection-heading">Endereços da mesa</h2></div></div>
+        <dl class="connection-details">
+          <div><dt>IP local</dt><dd id="local-ip">Detectando…</dd></div>
+          <div><dt>Porta</dt><dd id="local-port">—</dd></div>
+          <div class="connection-link-row"><dt>Link local</dt><dd><a id="local-link" href="#" class="quiet-link">Disponível após iniciar</a></dd></div>
+          <div class="connection-link-row"><dt>Link público</dt><dd id="public-link">Desativado</dd></div>
+          <div><dt>Túnel</dt><dd id="tunnel-status"><span class="status-dot muted"></span> Desativado</dd></div>
+        </dl>
+        <p class="small-note">O túnel só abre quando o Mestre pedir. A mesa local continua ativa se o serviço externo falhar.</p>
+      </aside>
+    </section>
+
+    <section id="table-screen" class="table-screen" hidden>
+      <div class="table-header">
+        <div class="table-title"><span class="brand-mark small" aria-hidden="true">✦</span><div><p class="eyebrow">MESA ATIVA</p><h1>Sala <span id="room-label">—</span></h1></div></div>
+        <div class="room-share">
+          <span id="role-label" class="role-pill">Jogador</span>
+          <button id="copy-room-link" class="quiet-button" type="button">Copiar convite</button>
+          <button id="whatsapp-share" class="quiet-button" type="button">WhatsApp</button>
+          <button id="back-to-lobby" class="icon-button" type="button" aria-label="Voltar para entrada" title="Sair da sala">↩</button>
+        </div>
+        <div class="table-connection card" aria-label="Conexão da mesa">
+          <span><b>IP local</b><span id="table-local-ip">—</span></span>
+          <span><b>Porta</b><span id="table-local-port">—</span></span>
+          <span><b>Link local</b><a id="table-local-link" href="#">—</a></span>
+          <span><b>Link público</b><span id="table-public-link">Desativado</span></span>
+          <span><b>Túnel</b><span id="table-tunnel-status">Desativado</span></span>
+          <button id="tunnel-toggle" class="quiet-button" type="button" hidden>Ativar link público</button>
+        </div>
+      </div>
+
+      <div class="table-layout">
+        <section class="map-panel card" aria-label="Mapa compartilhado">
+          <div class="map-toolbar">
+            <div class="map-tools">
+              <label class="token-name-control" for="token-name">Token <input id="token-name" maxlength="16" value="Aventureiro" aria-label="Nome do token"></label>
+              <label class="color-control" for="token-color">Cor <input id="token-color" type="color" value="#d7a95b" aria-label="Cor do token"></label>
+              <label class="token-size-control" for="token-size">Tamanho
+                <select id="token-size" aria-label="Tamanho do token"><option value="0.5">½</option><option value="1" selected>1</option><option value="1.5">1½</option><option value="2">2</option><option value="3">3</option></select>
+              </label>
+              <button id="add-token" class="tool-button" type="button"><span aria-hidden="true">＋</span> Token</button>
+              <button id="token-update" class="tool-button" type="button" disabled><span aria-hidden="true">✓</span> Salvar</button>
+              <button id="token-image-button" class="tool-button" type="button" disabled><span aria-hidden="true">◉</span> Imagem</button>
+              <input id="token-image-file" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+              <button id="remove-token" class="tool-button" type="button" disabled><span aria-hidden="true">−</span> Remover</button>
+              <button id="background-button" class="tool-button" type="button" hidden><span aria-hidden="true">▧</span> Fundo</button>
+              <input id="background-file" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+              <details id="token-properties" class="token-properties">
+                <summary>Propriedades</summary>
+                <div id="token-properties-grid" class="token-properties-grid">
+                  <label for="token-render-mode">Exibição<select id="token-render-mode"><option value="circle">Circular</option><option value="body">Corpo inteiro</option></select></label>
+                  <label for="token-rotation">Rotação <output id="token-rotation-value">0°</output><input id="token-rotation" type="range" min="0" max="360" step="0.1" value="0"></label>
+                  <label for="token-opacity">Opacidade <output id="token-opacity-value">100%</output><input id="token-opacity" type="range" min="0" max="1" step="0.05" value="1"></label>
+                  <label class="token-check"><input id="token-flip-x" type="checkbox"> Inverter horizontalmente</label>
+                  <label class="token-check"><input id="token-show-name" type="checkbox" checked> Mostrar nome</label>
+                  <label for="token-border-color">Borda <input id="token-border-color" type="color" value="#141017"></label>
+                  <label for="token-border-width">Espessura <output id="token-border-width-value">1.5 px</output><input id="token-border-width" type="range" min="0" max="6" step="0.5" value="1.5"></label>
+                  <fieldset id="token-master-properties" class="token-master-properties">
+                    <legend>Controles do Mestre</legend>
+                    <label class="token-check"><input id="token-locked" type="checkbox"> Bloqueado</label>
+                    <label class="token-check"><input id="token-collision" type="checkbox"> Colisão</label>
+                    <label class="token-check"><input id="token-lantern" type="checkbox"> Lanterna arcaica</label>
+                  </fieldset>
+                </div>
+              </details>
+              <fieldset id="vision-admin-controls" class="vision-admin-controls" hidden>
+                <legend>Visão</legend>
+                <label class="token-check"><input id="fog-enabled" type="checkbox"> Fog of War</label>
+                <label class="token-check"><input id="mist-enabled" type="checkbox"> Neblina</label>
+                <label for="fog-brush">Pintura<select id="fog-brush"><option value="none">Navegar</option><option value="reveal">Revelar área</option><option value="hide">Esconder área</option></select></label>
+              </fieldset>
+            </div>
+            <div class="map-navigation">
+              <div class="room-file-controls" aria-label="Arquivo da mesa">
+                <button id="save-acm" class="tool-button" type="button" hidden>Salvar Mesa</button>
+                <button id="load-acm" class="tool-button" type="button" hidden>Carregar Mesa</button>
+              </div>
+              <label class="movement-control" for="movement-mode">Movimento
+                <select id="movement-mode"><option value="snap">Snap à grade</option><option value="free">Livre</option></select>
+              </label>
+              <div class="zoom-controls" aria-label="Controles de zoom">
+                <button id="zoom-out" class="tool-button" type="button" aria-label="Diminuir zoom" title="Diminuir zoom">−</button>
+                <output id="zoom-level" aria-live="polite">100%</output>
+                <button id="zoom-in" class="tool-button" type="button" aria-label="Aumentar zoom" title="Aumentar zoom">＋</button>
+                <button id="zoom-reset" class="tool-button" type="button">Centralizar</button>
+              </div>
+            </div>
+            <span id="map-hint" class="map-hint">Arraste o vazio para navegar · roda do mouse para zoom · Espaço + arraste para mover</span>
+          </div>
+          <div class="canvas-wrap"><canvas id="board" tabindex="0" role="img" aria-label="Mapa quadriculado. Arraste áreas vazias para navegar e tokens autorizados para movê-los."></canvas></div>
+          <div class="map-footer"><span>Movimento do mapa é local · tokens sincronizados</span><span id="token-count">0 tokens</span></div>
+        </section>
+
+        <aside class="chat-panel card">
+          <section class="members-section" aria-labelledby="members-heading">
+            <div class="panel-heading"><div><p class="eyebrow">NA MESA</p><h2 id="members-heading">Participantes <span id="member-count" class="count-pill">0</span></h2></div><span class="online-mark" aria-hidden="true"></span></div>
+            <ul id="member-list" class="member-list"></ul>
+          </section>
+          <section class="voice-section" aria-label="Chat de voz">
+            <div class="voice-heading"><div><p class="eyebrow">ÁUDIO</p><h2>Voz da mesa</h2></div><div class="voice-controls"><button id="mic-toggle" class="quiet-button" type="button" aria-pressed="true" disabled>Silenciar</button><button id="voice-toggle" class="quiet-button" type="button" aria-pressed="false">Entrar na voz</button></div></div>
+            <p id="voice-status" class="voice-status">Microfone desligado</p>
+            <div id="remote-audio" class="remote-audio sr-only" aria-hidden="true"></div>
+          </section>
+          <section class="chat-section" aria-labelledby="chat-heading">
+            <div class="panel-heading chat-heading"><div><p class="eyebrow">CONVERSA</p><h2 id="chat-heading">Chat da mesa</h2></div><span class="chat-symbol" aria-hidden="true">⌁</span></div>
+            <section class="dice-section" aria-label="Método de rolagem">
+              <label class="dice-method-control" for="dice-method">Método de rolagem
+                <select id="dice-method">
+                  <option value="escrita">Escrita · /r 2d6+3</option>
+                  <option value="intuitivo">Intuitivo · botões</option>
+                  <option value="vida-real">Vida Real · dados físicos</option>
+                </select>
+              </label>
+              <p id="dice-method-hint" class="dice-method-hint">Use /r NdS no chat. O servidor calcula o resultado.</p>
+              <div id="dice-button-list" class="dice-button-list"></div>
+              <section id="dice-admin" class="dice-admin" hidden>
+                <button id="dice-add-button" class="quiet-button" type="button">Criar botão</button>
+                <form id="dice-button-form" class="dice-button-form" hidden>
+                  <label>Nome<input id="dice-button-name" maxlength="32" required></label>
+                  <label>Fórmula<input id="dice-button-formula" maxlength="24" placeholder="1d20+5" required></label>
+                  <label>Descrição<input id="dice-button-description" maxlength="120"></label>
+                  <label class="dice-availability"><input id="dice-button-enabled" type="checkbox" checked> Disponibilizar aos jogadores</label>
+                  <div class="dice-form-actions"><button class="quiet-button" type="submit">Salvar botão</button><button id="dice-cancel-button" class="quiet-button" type="button">Cancelar</button></div>
+                </form>
+              </section>
+            </section>
+            <div id="chat-log" class="chat-log" role="log" aria-live="polite" aria-relevant="additions"></div>
+            <form id="chat-form" class="chat-form">
+              <label class="sr-only" for="chat-input">Mensagem ou comando de dados</label>
+              <input id="chat-input" maxlength="300" autocomplete="off" placeholder="Mensagem ou /r 2d6+3" required>
+              <button type="submit" aria-label="Enviar mensagem">↑</button>
+            </form>
+            <p class="chat-tip">Dica: use <code>/r 2d6+3</code> para rolar dados.</p>
+          </section>
+        </aside>
+      </div>
+    </section>
+
+    <div id="notice" class="notice" role="status" aria-live="polite"></div>
+  </main>
+  <footer class="footer"><span>VTT Dinâmico</span><span>Feito para histórias compartilhadas</span></footer>
+</body>
+</html>

@@ -1,0 +1,15 @@
+# SDD ledger — plan: docs/superpowers/plans/2026-10-23-vtt-vision-token-controls-plan.md
+
+Ruling: The supplied project directory has no `.git` repository; work in place as requested rather than create a separate Git worktree — this leaves no Git rollback/history for the implementation.
+Ruling: The execution-plan helper scripts require Bash and Git, neither usable in this Windows non-repository workspace; follow their task steps manually and keep exact results in this ledger — automated brief/commit range capture is unavailable.
+
+Pre-flight: Task 1 produces Base64 fog-mask helpers and `tokensOverlap`; Task 2 consumes them for snapshots/events and server collision checks — signatures and state fields match.
+Pre-flight: Task 1 produces `isCellVisible` for CommonJS/browser use; Task 4 consumes it for per-player Canvas masking — `role`, `memberId`, and owned light source fields align.
+Pre-flight: Task 2 owns room snapshot fields; Task 3 consumes and persists them; Task 4 renders them — `{ fog: { enabled, revealedMask }, mistEnabled }` aligns across the plan.
+
+Task 1: complete (RED confirmed missing helper modules; focused tests: `node --test tests/vision.test.js tests/token-collision.test.js` → 8/8; full regression: `pnpm test` → 48/48).
+Task 2: complete. Test-first RED: new vision/token Socket.IO assertions failed before the server changes. GREEN: `node --test tests/vision-socket.test.js tests/tokens.test.js` → 12/12. Defaults, validation, Master-only configuration, late snapshots, atomic collision, lock rules, and movement-mode rejection are covered.
+Task 3: complete. Test-first RED: ACM round-trip/v1/v2 assertions failed against the v1-only implementation. GREEN: `node --test tests/acm.test.js` → 10/10. Export writes v2; v1 loads with defaults and reexports as v2; invalid masks/properties/collisions reject before room replacement.
+Task 4: implementation complete; automated route and helper tests plus `pnpm test` → 62/62; JavaScript syntax checks passed. Manual browser check at 390 × 844 px: joined via `?sala=ID`, created a token, saved rotation/opacity/name visibility, confirmed Master-only controls hidden, and visually checked personal lantern plus Fog/Neblina intersection. A DOM selector error found in the first run was corrected and the interaction repeated without errors. Electron Master UI, 760 px, body image/flip/border, actual touch gestures, and pan/zoom were not manually exercised.
+Task 5: complete. Test-first RED confirmed the old ejection event had no ACK callback. GREEN: `node --test tests/expulsion.test.js tests/auth.test.js tests/reconnect.test.js` → 9/9. Session revocation precedes the event; members/tokens disappear; stale actions/reconnect fail; no-ACK clients disconnect after a one-second bound.
+Task 6: documentation updated. Final full verification `pnpm test` → 62/62; `node --check` passed for `server.js`, `lib/acm.js`, `lib/validation.js`, `lib/vision.js`, `lib/token-collision.js`, and `public/renderer.js`. Independent read-only review requested; final review entry pending.
