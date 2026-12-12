@@ -35,8 +35,8 @@ test('ACM salva e restaura fundo, imagens, tokens, posições, grade e botões s
   const archive = server.exportAcm(master.id);
   const files = unzipSync(archive);
   const mesa = JSON.parse(Buffer.from(files['mesa.json']).toString('utf8'));
-  assert.equal(mesa.version, 8);
-  assert.equal(JSON.parse(Buffer.from(files['metadata.json']).toString('utf8')).version, 8);
+  assert.equal(mesa.version, 12);
+  assert.equal(JSON.parse(Buffer.from(files['metadata.json']).toString('utf8')).version, 12);
   assert.equal(mesa.settings.snapToGrid, false);
   assert.equal(mesa.settings.doorsInteractive, true);
   assert.deepEqual(mesa.walls, [
@@ -197,6 +197,8 @@ test('ACM v1 continua carregando com visão desligada e defaults seguros para to
     fogEnabled: false, fogColor: '#000000', fogOpacity: 1, hiddenMask: createFogMask(),
     mistEnabled: false, mistOpacity: 0.3, ambientMode: 'dia', ambientLevel: 1,
   });
+  assert.deepEqual(restored.characters, []);
+  assert.deepEqual(restored.characterConfig, { allowPlayerCreate: true, allowOwnerEdit: true });
   assert.deepEqual({ renderMode: restored.tokens[0].renderMode, rotation: restored.tokens[0].rotation,
     flipX: restored.tokens[0].flipX, opacity: restored.tokens[0].opacity, showName: restored.tokens[0].showName,
     borderColor: restored.tokens[0].borderColor, borderWidth: restored.tokens[0].borderWidth,
@@ -209,7 +211,7 @@ test('ACM v1 continua carregando com visão desligada e defaults seguros para to
     diceButtons: restored.diceButtons, vision: restored.vision,
   }));
   const upgradedMesa = JSON.parse(Buffer.from(upgraded['mesa.json']).toString('utf8'));
-  assert.equal(upgradedMesa.version, 8);
+  assert.equal(upgradedMesa.version, 12);
   assert.equal(upgradedMesa.vision.fogEnabled, false);
   assert.equal(upgradedMesa.tokens[0].renderMode, 'circle');
 });
@@ -232,7 +234,7 @@ test('importar ACM v1 preserva compatibilidade e exporta a próxima gravação e
   assert.equal(state.mistOpacity, 0.3);
   assert.equal(state.tokens[0].locked, false);
   const upgraded = unzipSync(server.exportAcm(master.id));
-  assert.equal(JSON.parse(Buffer.from(upgraded['mesa.json']).toString('utf8')).version, 8);
+  assert.equal(JSON.parse(Buffer.from(upgraded['mesa.json']).toString('utf8')).version, 12);
   master.close();
   assert.equal(server.rooms.get(room.roomId).tokens.get('0123456789abcdef').lantern, false);
 });
@@ -320,9 +322,54 @@ test('ACM v2 a v5 continuam carregando e reexportam em v6', () => {
     const upgraded = JSON.parse(Buffer.from(unzipSync(require('../lib/acm').createAcm({
       background: null, tokens: restored.tokens, snapToGrid: true, diceButtons: [], vision: restored.vision,
     }))['mesa.json']).toString('utf8'));
-    assert.equal(upgraded.version, 8);
+    assert.equal(upgraded.version, 12);
     assert.equal(upgraded.tokens[0].lanternRadius, version >= 3 ? 5 : 3);
   }
+});
+
+test('ACM salva e restaura personagens, fichas e configuração', async (t) => {
+  const server = await startTestServer(t);
+  const { socket: master, room: created } = await createMaster(server);
+  const { socket: player, result: joined } = await joinRoom(server, created.roomId, 'Jogador');
+  const character = await emit(player, 'personagem:criar', {
+    name: 'Aria', image: PNG,
+    tokenConfig: { color: '#44aa77', size: 1.5, renderMode: 'body' },
+  });
+  assert.equal(character.ok, true);
+  assert.equal((await emit(player, 'personagem:atualizar', {
+    characterId: character.characterId,
+    fields: [{ key: 'forca', label: 'Força', type: 'number', value: 3 }],
+    inventory: [{ name: 'Corda', quantity: 2, description: '10 m' }],
+    diceButtons: [{ name: 'Ataque', formula: '1d20+3' }],
+  })).ok, true);
+  const handout = await emit(master, 'handout:criar', { name: 'Pista', image: PNG });
+  assert.equal(handout.ok, true);
+  assert.equal((await emit(master, 'handout:instancia:criar', {
+    handoutId: handout.handoutId, x: 20, y: 20, width: 6, height: 6,
+  })).ok, true);
+  const placed = await emit(player, 'personagem:token', { characterId: character.characterId, action: 'place', x: 40, y: 40 });
+  assert.equal(placed.ok, true);
+  assert.equal((await emit(master, 'personagem:config', { allowPlayerCreate: false })).ok, true);
+  const state = server.importAcm(master.id, server.exportAcm(master.id));
+  assert.equal(state.characters.length, 1);
+  assert.equal(state.characters[0].name, 'Aria');
+  assert.equal(state.characters[0].fields[0].value, 3);
+  assert.equal(state.characters[0].ownerId, joined.state.meuMemberId);
+  assert.equal(state.characters[0].image, PNG);
+  assert.deepEqual(state.characters[0].tokenConfig, { color: '#44AA77', size: 1.5, renderMode: 'body' });
+  assert.equal(state.characters[0].tokenId, placed.tokenId, 'associação personagem-token persiste');
+  assert.equal(state.tokens.find((token) => token.id === placed.tokenId).image, PNG);
+  assert.deepEqual(state.characters[0].inventory.map((item) => [item.name, item.quantity]), [['Corda', 2]]);
+  assert.equal(state.characters[0].diceButtons[0].formula, '1d20+3');
+  assert.equal(state.handouts.length, 1);
+  assert.equal(state.handouts[0].name, 'Pista');
+  assert.equal(state.handouts[0].image, PNG);
+  assert.equal(state.handoutInstances.length, 1);
+  assert.equal(state.handoutInstances[0].width, 6);
+  assert.equal(state.handoutInstances[0].handoutId, handout.handoutId);
+  assert.deepEqual(state.characterConfig, { allowPlayerCreate: false, allowOwnerEdit: true });
+  master.close();
+  player.close();
 });
 
 test('ACM valida assinaturas reais das imagens e rejeita fórmulas de dados inválidas', () => {
@@ -354,7 +401,7 @@ test('ACM rejeita conteúdo ZIP declarado acima do limite antes de descompactar'
     const commentLength = archive.readUInt16LE(offset + 32);
     const name = archive.toString('ascii', offset + 46, offset + 46 + nameLength);
     if (name === 'mapa/fundo.png') {
-      archive.writeUInt32LE(5 * 1024 * 1024 + 1, offset + 24);
+      archive.writeUInt32LE(20 * 1024 * 1024 + 1, offset + 24);
       patched = true;
       break;
     }

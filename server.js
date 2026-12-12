@@ -13,6 +13,30 @@ const { createFogMask, paintFogCells } = require('./lib/vision');
 const { tokensOverlap } = require('./lib/token-collision');
 const { createTravelCheck, firstTokenContact, maxTravel, pushDistance, resolveMove } = require('./lib/movement');
 const {
+  MAX_CHARACTERS,
+  MAX_CHARACTER_IMAGE_BYTES_PER_ROOM,
+  characterVisibleTo,
+  defaultFields,
+  validateCharacterDiceButtons,
+  validateCharacterImage,
+  validateCharacterName,
+  validateFields,
+  validateInventory,
+  validateSystem,
+  validateTokenConfig,
+  validateVisibility,
+} = require('./lib/character');
+const {
+  MAX_HANDOUTS,
+  MAX_HANDOUT_IMAGE_BYTES_PER_ROOM,
+  MAX_HANDOUT_INSTANCES,
+  imageBytes: handoutImageBytes,
+  validateHandoutImage,
+  validateHandoutName,
+  validateHandoutNote,
+  validateInstanceGeometry,
+} = require('./lib/handout');
+const {
   MAX_WALLS, blockingSegments, doorSweepHitsToken, subtractSegment, tokenFootprintHitsWall, tokenPathHitsWall, validateWall,
 } = require('./lib/walls');
 const { createAcm, parseAcm } = require('./lib/acm');
@@ -48,7 +72,7 @@ const MAX_TOKENS = 100;
 const MAX_MESSAGES = 100;
 const MAX_TOKEN_IMAGE_BYTES_PER_ROOM = 2 * 1024 * 1024;
 const MAX_VOICE_MEMBERS = 8;
-const MAX_SOCKET_PAYLOAD = 12 * 1024 * 1024;
+const MAX_SOCKET_PAYLOAD = 32 * 1024 * 1024;
 const MAX_DICE_BUTTONS = 30;
 
 function scrypt(value, salt, length = 64) {
@@ -239,7 +263,7 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
     return session;
   }
 
-  function snapshot(room, memberId, { includeBackground = true, includeTokenImages = true, includeWalls = true } = {}) {
+  function snapshot(room, memberId, { includeBackground = true, includeTokenImages = true, includeWalls = true, includeCharacterImages = true, includeHandoutImages = true } = {}) {
     const state = {
       id: room.id,
       mestre: { memberId: room.masterMemberId, name: room.members.get(room.masterMemberId)?.name || room.masterName },
@@ -247,6 +271,57 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
         memberId: id, name, role, connected,
         inVoice: room.voiceMembers.has(id), speaking: room.voiceMembers.get(id)?.speaking || false,
       })),
+      characters: [...room.characters.values()]
+        .filter((character) => characterVisibleTo(character, memberId, room.members.get(memberId)?.role))
+        .map((character) => ({
+          id: character.id,
+          name: character.name,
+          ownerId: character.ownerId,
+          ownerName: character.ownerName,
+          systemId: character.systemId,
+          visibility: character.visibility,
+          fields: character.fields.map((field) => ({ ...field })),
+          inventory: character.inventory.map((item) => ({ ...item })),
+          diceButtons: character.diceButtons.map((button) => ({ ...button })),
+          tokenId: character.tokenId,
+          ...(includeCharacterImages ? { image: character.image } : {}),
+          tokenConfig: { ...character.tokenConfig },
+          updatedAt: character.updatedAt,
+        })),
+      characterConfig: { ...room.characterConfig },
+      characterRevision: room.characterRevision,
+      handouts: room.members.get(memberId)?.role === 'mestre'
+        ? [...room.handouts.values()].map((handout) => ({
+          id: handout.id,
+          name: handout.name,
+          note: handout.note,
+          ...(includeHandoutImages ? { image: handout.image } : {}),
+          updatedAt: handout.updatedAt,
+        }))
+        : [],
+      handoutAssets: (() => {
+        const ids = new Set([...room.handoutInstances.values()].map((instance) => instance.handoutId));
+        if (room.presentedHandout) ids.add(room.presentedHandout.id);
+        return [...ids].map((id) => {
+          const handout = room.handouts.get(id);
+          const presented = room.presentedHandout?.id === id ? room.presentedHandout : null;
+          const instance = [...room.handoutInstances.values()].find((item) => item.handoutId === id);
+          const source = handout || presented || (instance?.image ? { name: instance.name || 'Handout', image: instance.image } : null);
+          if (!source) return null;
+          return { id, name: source.name, ...(includeHandoutImages ? { image: source.image } : {}) };
+        }).filter(Boolean);
+      })(),
+      handoutInstances: [...room.handoutInstances.values()].map(({ id, handoutId, x, y, width, height }) => (
+        { id, handoutId, x, y, width, height }
+      )),
+      presentedHandout: room.presentedHandout
+        ? {
+          id: room.presentedHandout.id,
+          name: room.presentedHandout.name,
+          ...(includeHandoutImages ? { image: room.presentedHandout.image } : {}),
+        }
+        : null,
+      handoutRevision: room.handoutRevision,
       tokens: [...room.tokens.values()].map(({ id, name, x, y, color, ownerId, ownerName, size, image,
         renderMode, rotation, flipX, opacity, showName, borderColor, borderWidth, locked, collision, lantern,
         lanternRadius, lanternAngle, mass }) => ({
@@ -276,12 +351,14 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
     return state;
   }
 
-  function broadcastRoom(room, { includeBackground = false, includeTokenImages = false, exceptMemberId = null, includeWalls = false } = {}) {
+  function broadcastRoom(room, { includeBackground = false, includeTokenImages = false, exceptMemberId = null, includeWalls = false, includeCharacterImages = false, includeHandoutImages = false } = {}) {
     for (const member of room.members.values()) {
       if (member.memberId === exceptMemberId) continue;
       const session = sessions.get(member.sessionToken);
       if (!session?.activeSocketId) continue;
-      io.sockets.sockets.get(session.activeSocketId)?.emit('sala:estado', snapshot(room, member.memberId, { includeBackground, includeTokenImages, includeWalls }));
+      io.sockets.sockets.get(session.activeSocketId)?.emit('sala:estado', snapshot(room, member.memberId, {
+        includeBackground, includeTokenImages, includeWalls, includeCharacterImages, includeHandoutImages,
+      }));
     }
   }
 
@@ -322,12 +399,13 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
 
   function rollForMember(room, session, expression, buttonName = null) {
     const result = rollDice(expression);
+    const groups = result.groups.map(({ sides, count, rolls, total }) => ({ sides, count, rolls, total }));
     pushMessage(room, {
       id: crypto.randomUUID(), tipo: 'dado', memberId: session.memberId, nome: session.name,
       expressao: expression, rolagens: result.rolls, modificador: result.modifier,
-      total: result.total, ...(buttonName ? { buttonName } : {}), criadoEm: Date.now(),
+      grupos: groups, total: result.total, ...(buttonName ? { buttonName } : {}), criadoEm: Date.now(),
     });
-    return { total: result.total };
+    return { total: result.total, grupos: groups };
   }
 
   function diceButtonText(value, label, max, min = 0) {
@@ -343,6 +421,59 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
     room.memberRevision += 1;
     broadcastRoom(room);
     return true;
+  }
+
+  function releaseCharacters(room, memberId) {
+    let changed = false;
+    for (const character of room.characters.values()) {
+      if (character.ownerId !== memberId) continue;
+      character.ownerId = null;
+      character.ownerName = null;
+      character.updatedAt = Date.now();
+      changed = true;
+    }
+    if (changed) room.characterRevision += 1;
+  }
+
+  function unlinkCharacterToken(room, tokenId) {
+    let changed = false;
+    for (const character of room.characters.values()) {
+      if (character.tokenId !== tokenId) continue;
+      character.tokenId = null;
+      character.updatedAt = Date.now();
+      changed = true;
+    }
+    if (changed) room.characterRevision += 1;
+  }
+
+  function removeTokenFromRoom(room, token) {
+    if (!token || !room.tokens.has(token.id)) return 0;
+    const bytes = token.image ? Buffer.byteLength(token.image.slice(token.image.indexOf(',') + 1), 'base64') : 0;
+    room.tokens.delete(token.id);
+    room.tokenImageBytes -= bytes;
+    unlinkCharacterToken(room, token.id);
+    return bytes;
+  }
+
+  const bytesOfImage = (value) => (value ? Buffer.byteLength(value.slice(value.indexOf(',') + 1), 'base64') : 0);
+
+  // Derived from the real stored references instead of an incremental
+  // counter: removing items/characters frees space and an identical image
+  // shared by several objects counts once.
+  function recomputeCharacterImageBytes(room) {
+    const seen = new Set();
+    let total = 0;
+    const add = (value) => {
+      if (!value || seen.has(value)) return;
+      seen.add(value);
+      total += bytesOfImage(value);
+    };
+    for (const character of room.characters.values()) {
+      add(character.image);
+      for (const item of character.inventory) add(item.image);
+    }
+    room.characterImageBytes = total;
+    return total;
   }
 
   function pushEdit(room, undo, redo, tag = null) {
@@ -420,16 +551,6 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       }
     }
     return true;
-  }
-
-  function assertNoWallPath(room, from, to, size) {
-    if (!canPassWalls(room, from, to, size)) throw new Error('Movimento bloqueado por parede ou porta fechada.');
-  }
-
-  function tokenTravelOnly(from, to, size, room, selfId) {
-    return createTravelCheck({
-      size, collision: true, walls: [], tokens: tokenCenters(room), selfId, allowEscape: true,
-    })(from, to);
   }
 
   // Momentum push: the struck token is resolved against walls, doors and the
@@ -587,45 +708,54 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       if (!limiter.allow(`token:move:${session.memberId}`, 30, 1000)) throw new Error('Movimentação rápida demais.');
       const token = room.tokens.get(payload.tokenId);
       if (!token) throw new Error('Token não encontrado.');
-      if (session.role !== 'mestre' && token.ownerId !== session.memberId) throw new Error('Você só pode mover seus próprios tokens.');
       if (session.role !== 'mestre' && token.locked) throw new Error('Este token está bloqueado pelo Mestre.');
-      const { x, y } = cellPoint(validateCoordinates(payload.x, payload.y), room.snapToGrid, token.size);
-      const fromCenter = { x: token.x + 0.5, y: token.y + 0.5 };
-      const toCenter = { x: x + 0.5, y: y + 0.5 };
-      const intentPoint = payload.intentX !== undefined && payload.intentY !== undefined
-        ? cellPoint(validateCoordinates(payload.intentX, payload.intentY), room.snapToGrid, token.size)
-        : { x, y };
-      const intentCenter = { x: intentPoint.x + 0.5, y: intentPoint.y + 0.5 };
-      assertNoWallPath(room, fromCenter, toCenter, token.size);
-
-      let pushed = null;
-      const contact = firstTokenContact({
-        from: fromCenter, to: intentCenter, size: token.size, tokens: tokenCenters(room), selfId: token.id,
-      });
-      if (contact) {
-        const intentLength = Math.hypot(intentCenter.x - fromCenter.x, intentCenter.y - fromCenter.y) || 1;
-        const wallLimit = maxTravel(fromCenter, intentCenter, (from, to) => canPassWalls(room, from, to, token.size));
-        const wallT = Math.hypot(wallLimit.x - fromCenter.x, wallLimit.y - fromCenter.y) / intentLength;
-        const target = room.tokens.get(contact.tokenId);
-        if (target && wallT >= contact.t - 1e-6) {
-          const contactPoint = {
-            x: fromCenter.x + (intentCenter.x - fromCenter.x) * contact.t,
-            y: fromCenter.y + (intentCenter.y - fromCenter.y) * contact.t,
-          };
-          const targetCenter = { x: target.x + 0.5, y: target.y + 0.5 };
-          const dx = targetCenter.x - contactPoint.x;
-          const dy = targetCenter.y - contactPoint.y;
-          const length = Math.hypot(dx, dy) || 1;
-          const speed = Math.min(5, intentLength);
-          const distance = pushDistance({
-            speed, moverMass: token.mass ?? 1, targetMass: target.mass ?? 1,
-          });
-          pushed = pushToken(room, target, { x: dx / length, y: dy / length }, distance);
+      if (session.role !== 'mestre') {
+        const linked = [...room.characters.values()].find((character) => character.tokenId === token.id);
+        if (linked && !characterVisibleTo(linked, session.memberId, session.role)) {
+          throw new Error('Este personagem não está visível para você.');
         }
       }
-      const clamped = maxTravel(fromCenter, toCenter, (from, to) => tokenTravelOnly(from, to, token.size, room, token.id));
-      const finalX = clamped.x - 0.5;
-      const finalY = clamped.y - 0.5;
+      const { x, y } = cellPoint(validateCoordinates(payload.x, payload.y), room.snapToGrid, token.size);
+      const fromCenter = { x: token.x + 0.5, y: token.y + 0.5 };
+      const desiredCenter = { x: x + 0.5, y: y + 0.5 };
+      const now = Date.now();
+      // One authoritative trajectory: the requested point is resolved by the
+      // server against walls, doors and tokens. The client only predicts.
+      const canTravel = createTravelCheck({
+        size: token.size, collision: true, walls: room.walls, tokens: tokenCenters(room), selfId: token.id, now,
+      });
+      const resolved = resolveMove({ from: fromCenter, desired: desiredCenter, canTravel, snap: room.snapToGrid });
+      const finalX = resolved.x - 0.5;
+      const finalY = resolved.y - 0.5;
+      const moved = Math.hypot(resolved.x - fromCenter.x, resolved.y - fromCenter.y);
+
+      let pushed = null;
+      if (moved > 0.02) {
+        const contact = firstTokenContact({
+          from: fromCenter, to: desiredCenter, size: token.size, tokens: tokenCenters(room), selfId: token.id,
+        });
+        if (contact) {
+          const trajectoryLength = Math.hypot(desiredCenter.x - fromCenter.x, desiredCenter.y - fromCenter.y) || 1;
+          const wallLimit = maxTravel(fromCenter, desiredCenter, (from, to) => canPassWalls(room, from, to, token.size));
+          const wallT = Math.hypot(wallLimit.x - fromCenter.x, wallLimit.y - fromCenter.y) / trajectoryLength;
+          const target = room.tokens.get(contact.tokenId);
+          if (target && wallT >= contact.t - 1e-6) {
+            const contactPoint = {
+              x: fromCenter.x + (desiredCenter.x - fromCenter.x) * contact.t,
+              y: fromCenter.y + (desiredCenter.y - fromCenter.y) * contact.t,
+            };
+            const targetCenter = { x: target.x + 0.5, y: target.y + 0.5 };
+            const dx = targetCenter.x - contactPoint.x;
+            const dy = targetCenter.y - contactPoint.y;
+            const length = Math.hypot(dx, dy) || 1;
+            const speed = Math.min(5, trajectoryLength);
+            const distance = pushDistance({
+              speed, moverMass: token.mass ?? 1, targetMass: target.mass ?? 1,
+            });
+            pushed = pushToken(room, target, { x: dx / length, y: dy / length }, distance);
+          }
+        }
+      }
       const previousPosition = { x: token.x, y: token.y };
       Object.assign(token, { x: finalX, y: finalY });
       pushEdit(room, () => Object.assign(token, previousPosition), () => Object.assign(token, { x: finalX, y: finalY }));
@@ -704,6 +834,7 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       const removedBytes = token.image ? Buffer.byteLength(token.image.slice(token.image.indexOf(',') + 1), 'base64') : 0;
       room.tokens.delete(token.id);
       room.tokenImageBytes -= removedBytes;
+      unlinkCharacterToken(room, token.id);
       pushEdit(room,
         () => { room.tokens.set(removed.id, removed); room.tokenImageBytes += removedBytes; },
         () => { room.tokens.delete(removed.id); room.tokenImageBytes -= removedBytes; });
@@ -716,6 +847,14 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       requireMaster(session);
       if (!limiter.allow(`background:${session.memberId}`, 4, 60_000)) throw new Error('Muitas alterações de fundo. Aguarde um minuto.');
       room.background = validateImageDataUrl(payload.dataUrl);
+      broadcastRoom(room, { includeBackground: true });
+    });
+
+    register(socket, 'fundo:remover', async () => {
+      const { room, session } = roomForSocket(socket);
+      requireMaster(session);
+      if (!limiter.allow(`background:${session.memberId}`, 4, 60_000)) throw new Error('Muitas alterações de fundo. Aguarde um minuto.');
+      room.background = null;
       broadcastRoom(room, { includeBackground: true });
     });
 
@@ -1072,6 +1211,427 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       });
     });
 
+    register(socket, 'personagem:criar', async (payload = {}) => {
+      const { room, session } = roomForSocket(socket);
+      if (!limiter.allow(`char:create:${session.memberId}`, 10, 60_000)) throw new Error('Muitos personagens criados. Aguarde um pouco.');
+      if (room.characters.size >= MAX_CHARACTERS) throw new Error('A sala atingiu o limite de personagens.');
+      const isMaster = session.role === 'mestre';
+      if (!isMaster && !room.characterConfig.allowPlayerCreate) throw new Error('O Mestre não permitiu que jogadores criem personagens.');
+      let ownerId = session.memberId;
+      if (isMaster && payload.ownerId !== undefined) {
+        ownerId = payload.ownerId === null || payload.ownerId === '' ? null : String(payload.ownerId);
+      }
+      if (ownerId !== null && !room.members.has(ownerId)) throw new Error('Jogador inválido para o personagem.');
+      const owner = ownerId ? room.members.get(ownerId) : null;
+      const character = {
+        id: crypto.randomBytes(8).toString('hex'),
+        name: validateCharacterName(payload.name),
+        ownerId,
+        ownerName: owner?.name || null,
+        systemId: payload.systemId === undefined ? 'universal' : validateSystem(payload.systemId),
+        visibility: isMaster && payload.visibility !== undefined ? validateVisibility(payload.visibility) : 'owner',
+        fields: payload.fields === undefined ? defaultFields() : validateFields(payload.fields),
+        inventory: validateInventory(payload.inventory),
+        diceButtons: validateCharacterDiceButtons(payload.diceButtons),
+        tokenId: null,
+        image: payload.image === undefined ? null : validateCharacterImage(payload.image),
+        tokenConfig: validateTokenConfig(payload.tokenConfig),
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      room.characters.set(character.id, character);
+      if (recomputeCharacterImageBytes(room) > MAX_CHARACTER_IMAGE_BYTES_PER_ROOM) {
+        room.characters.delete(character.id);
+        recomputeCharacterImageBytes(room);
+        throw new Error('A sala atingiu o limite total de 4 MB em imagens de personagem/inventário.');
+      }
+      room.characterRevision += 1;
+      broadcastRoom(room, { includeCharacterImages: true });
+      return { characterId: character.id };
+    });
+
+    register(socket, 'personagem:atualizar', async (payload = {}) => {
+      const { room, session } = roomForSocket(socket);
+      if (!limiter.allow(`char:update:${session.memberId}`, 40, 10_000)) throw new Error('Muitas alterações de personagem.');
+      const character = room.characters.get(payload.characterId);
+      if (!character) throw new Error('Personagem não encontrado.');
+      const isMaster = session.role === 'mestre';
+      const isOwner = character.ownerId === session.memberId;
+      if (!isMaster && !isOwner) throw new Error('Você só pode alterar seu próprio personagem.');
+      if (!isMaster && !room.characterConfig.allowOwnerEdit) throw new Error('O Mestre não permitiu que jogadores editem fichas.');
+      const updates = {};
+      if (payload.name !== undefined) updates.name = validateCharacterName(payload.name);
+      if (payload.fields !== undefined) updates.fields = validateFields(payload.fields);
+      if (payload.inventory !== undefined) updates.inventory = validateInventory(payload.inventory);
+      if (payload.diceButtons !== undefined) updates.diceButtons = validateCharacterDiceButtons(payload.diceButtons);
+      if (payload.tokenConfig !== undefined) updates.tokenConfig = validateTokenConfig(payload.tokenConfig);
+      const touchesImages = payload.image !== undefined || payload.inventory !== undefined;
+      if (payload.image !== undefined) updates.image = validateCharacterImage(payload.image);
+      if (payload.visibility !== undefined) {
+        if (!isMaster) throw new Error('Apenas o Mestre pode alterar a visibilidade do personagem.');
+        updates.visibility = validateVisibility(payload.visibility);
+      }
+      if (!Object.keys(updates).length) throw new Error('Nenhuma alteração informada.');
+      const previousImages = { image: character.image, inventory: character.inventory };
+      Object.assign(character, updates, { updatedAt: Date.now() });
+      if (touchesImages && recomputeCharacterImageBytes(room) > MAX_CHARACTER_IMAGE_BYTES_PER_ROOM) {
+        Object.assign(character, previousImages);
+        recomputeCharacterImageBytes(room);
+        throw new Error('A sala atingiu o limite total de 4 MB em imagens de personagem/inventário.');
+      }
+      room.characterRevision += 1;
+      broadcastRoom(room, { includeCharacterImages: true });
+      return { characterId: character.id };
+    });
+
+    register(socket, 'personagem:atribuir', async (payload = {}) => {
+      const { room, session } = roomForSocket(socket);
+      requireMaster(session);
+      if (!limiter.allow(`char:assign:${session.memberId}`, 30, 60_000)) throw new Error('Muitas atribuições de personagem.');
+      const character = room.characters.get(payload.characterId);
+      if (!character) throw new Error('Personagem não encontrado.');
+      const ownerId = payload.memberId === null || payload.memberId === '' ? null : String(payload.memberId);
+      if (ownerId !== null && !room.members.has(ownerId)) throw new Error('Jogador inválido.');
+      character.ownerId = ownerId;
+      character.ownerName = ownerId ? room.members.get(ownerId).name : null;
+      character.updatedAt = Date.now();
+      if (character.tokenId && room.tokens.has(character.tokenId)) {
+        const token = room.tokens.get(character.tokenId);
+        token.ownerId = ownerId || room.masterMemberId;
+        token.ownerName = room.members.get(token.ownerId)?.name || null;
+      }
+      room.characterRevision += 1;
+      broadcastRoom(room, { includeCharacterImages: true });
+      return { characterId: character.id, ownerId };
+    });
+
+    register(socket, 'personagem:token', async (payload = {}) => {
+      const { room, session } = roomForSocket(socket);
+      if (!limiter.allow(`char:token:${session.memberId}`, 30, 10_000)) throw new Error('Muitas ações de token do personagem.');
+      const character = room.characters.get(payload.characterId);
+      if (!character) throw new Error('Personagem não encontrado.');
+      const isMaster = session.role === 'mestre';
+      const isOwner = character.ownerId === session.memberId;
+      if (!isMaster && !isOwner) throw new Error('Você só pode gerenciar o token do seu personagem.');
+      if (!isMaster && !room.characterConfig.allowOwnerEdit) throw new Error('O Mestre não permitiu que jogadores editem fichas.');
+      if (!['place', 'remove', 'sync'].includes(payload.action)) throw new Error('Ação de token inválida.');
+      const linked = character.tokenId ? room.tokens.get(character.tokenId) : null;
+      const imageBytes = (value) => (value ? Buffer.byteLength(value.slice(value.indexOf(',') + 1), 'base64') : 0);
+
+      if (payload.action === 'remove') {
+        if (linked) removeTokenFromRoom(room, linked);
+        character.tokenId = null;
+      } else if (!linked && payload.action === 'sync') {
+        throw new Error('O personagem não tem token no mapa.');
+      } else if (!linked) {
+        if (room.tokens.size >= MAX_TOKENS) throw new Error('A sala atingiu o limite de tokens.');
+        if (!character.ownerId && !isMaster) throw new Error('Apenas o Mestre pode posicionar o token de um personagem sem dono.');
+        const owner = character.ownerId ? room.members.get(character.ownerId) : room.members.get(room.masterMemberId);
+        if (!owner) throw new Error('O dono do personagem não está mais na sala.');
+        if (room.tokenImageBytes + imageBytes(character.image) > MAX_TOKEN_IMAGE_BYTES_PER_ROOM) {
+          throw new Error('A sala atingiu o limite total de 2 MB em imagens de token.');
+        }
+        const requested = cellPoint(
+          validateCoordinates(payload.x === undefined ? 100 : payload.x, payload.y === undefined ? 100 : payload.y),
+          room.snapToGrid, character.tokenConfig.size,
+        );
+        const position = freeTokenPoint(room, requested, character.tokenConfig.size);
+        const token = {
+          id: crypto.randomBytes(8).toString('hex'),
+          name: character.name,
+          x: position.x,
+          y: position.y,
+          color: character.tokenConfig.color,
+          size: character.tokenConfig.size,
+          image: character.image,
+          renderMode: character.tokenConfig.renderMode,
+          rotation: 0, flipX: false, opacity: 1, showName: true,
+          borderColor: '#141017', borderWidth: 1.5, locked: false, collision: false,
+          lantern: false, lanternRadius: 3, lanternAngle: 90, mass: 1,
+          ownerId: owner.memberId, ownerName: owner.name,
+        };
+        room.tokens.set(token.id, token);
+        room.tokenImageBytes += imageBytes(token.image);
+        character.tokenId = token.id;
+      } else {
+        const nextBytes = room.tokenImageBytes - imageBytes(linked.image) + imageBytes(character.image);
+        if (nextBytes > MAX_TOKEN_IMAGE_BYTES_PER_ROOM) throw new Error('A sala atingiu o limite total de 2 MB em imagens de token.');
+        assertPositionClear(room, { x: linked.x + 0.5, y: linked.y + 0.5 }, character.tokenConfig.size, linked.id,
+          'O token do personagem não cabe na posição atual com esse tamanho.');
+        Object.assign(linked, {
+          name: character.name,
+          color: character.tokenConfig.color,
+          size: character.tokenConfig.size,
+          renderMode: character.tokenConfig.renderMode,
+          image: character.image,
+        });
+        room.tokenImageBytes = nextBytes;
+      }
+      character.updatedAt = Date.now();
+      room.characterRevision += 1;
+      broadcastRoom(room, { includeTokenImages: true, includeCharacterImages: true });
+      return { characterId: character.id, tokenId: character.tokenId };
+    });
+
+    register(socket, 'personagem:rolar', async (payload = {}) => {
+      const { room, session } = roomForSocket(socket);
+      if (!limiter.allow(`char:roll:${session.memberId}`, 20, 10_000)) throw new Error('Você está rolando dados rápido demais.');
+      const character = room.characters.get(payload.characterId);
+      if (!character) throw new Error('Personagem não encontrado.');
+      if (!characterVisibleTo(character, session.memberId, session.role)) throw new Error('Este personagem não está visível para você.');
+      const isMaster = session.role === 'mestre';
+      if (!isMaster && character.ownerId !== session.memberId) throw new Error('Você só pode rolar dados do seu personagem.');
+      const button = character.diceButtons.find((item) => item.id === payload.buttonId);
+      if (!button) throw new Error('Botão de dados não encontrado.');
+      return rollForMember(room, session, button.formula, `${character.name} · ${button.name}`);
+    });
+
+    register(socket, 'personagem:rolar-item', async (payload = {}) => {
+      const { room, session } = roomForSocket(socket);
+      if (!limiter.allow(`char:roll:${session.memberId}`, 20, 10_000)) throw new Error('Você está rolando dados rápido demais.');
+      const character = room.characters.get(payload.characterId);
+      if (!character) throw new Error('Personagem não encontrado.');
+      if (!characterVisibleTo(character, session.memberId, session.role)) throw new Error('Este personagem não está visível para você.');
+      if (session.role !== 'mestre' && character.ownerId !== session.memberId) throw new Error('Você só pode rolar dados do seu personagem.');
+      const item = character.inventory.find((entry) => entry.id === payload.itemId);
+      if (!item || item.type !== 'weapon' || !item.weapon) throw new Error('Arma não encontrada no inventário.');
+      const kind = payload.kind === 'attack' ? 'attack' : payload.kind === 'damage' ? 'damage' : null;
+      if (!kind) throw new Error('Tipo de rolagem da arma inválido.');
+      const formula = item.weapon[kind];
+      if (!formula) throw new Error(kind === 'attack' ? 'A arma não tem fórmula de ataque.' : 'A arma não tem fórmula de dano.');
+      return rollForMember(room, session, formula, `${character.name} · ${item.name} (${kind === 'attack' ? 'ataque' : 'dano'})`);
+    });
+
+    register(socket, 'personagem:remover', async (payload = {}) => {
+      const { room, session } = roomForSocket(socket);
+      if (!limiter.allow(`char:remove:${session.memberId}`, 20, 60_000)) throw new Error('Muitas remoções de personagem.');
+      const character = room.characters.get(payload.characterId);
+      if (!character) throw new Error('Personagem não encontrado.');
+      if (session.role !== 'mestre' && character.ownerId !== session.memberId) throw new Error('Você só pode remover seu próprio personagem.');
+      if (character.tokenId) {
+        const linked = room.tokens.get(character.tokenId);
+        if (linked) removeTokenFromRoom(room, linked);
+      }
+      if (character.image) room.characterImageBytes -= Buffer.byteLength(character.image.slice(character.image.indexOf(',') + 1), 'base64');
+      room.characters.delete(character.id);
+      recomputeCharacterImageBytes(room);
+      room.characterRevision += 1;
+      broadcastRoom(room, { includeTokenImages: true, includeCharacterImages: true });
+      return { characterId: character.id };
+    });
+
+    register(socket, 'personagem:config', async (payload = {}) => {
+      const { room, session } = roomForSocket(socket);
+      requireMaster(session);
+      const updates = {};
+      if (payload.allowPlayerCreate !== undefined) {
+        if (typeof payload.allowPlayerCreate !== 'boolean') throw new Error('Configuração inválida.');
+        updates.allowPlayerCreate = payload.allowPlayerCreate;
+      }
+      if (payload.allowOwnerEdit !== undefined) {
+        if (typeof payload.allowOwnerEdit !== 'boolean') throw new Error('Configuração inválida.');
+        updates.allowOwnerEdit = payload.allowOwnerEdit;
+      }
+      if (!Object.keys(updates).length) throw new Error('Nenhuma configuração informada.');
+      Object.assign(room.characterConfig, updates);
+      room.characterRevision += 1;
+      broadcastRoom(room);
+      return { characterConfig: { ...room.characterConfig } };
+    });
+
+    register(socket, 'handout:criar', async (payload = {}) => {
+      const { room, session } = roomForSocket(socket);
+      requireMaster(session);
+      if (!limiter.allow(`handout:create:${session.memberId}`, 30, 60_000)) throw new Error('Muitos handouts criados.');
+      if (room.handouts.size >= MAX_HANDOUTS) throw new Error('A sala atingiu o limite de handouts.');
+      const image = validateHandoutImage(payload.image);
+      const bytes = handoutImageBytes(image);
+      if (room.handoutImageBytes + bytes > MAX_HANDOUT_IMAGE_BYTES_PER_ROOM) throw new Error('A sala atingiu o limite de imagens de handout.');
+      const handout = {
+        id: crypto.randomBytes(8).toString('hex'),
+        name: validateHandoutName(payload.name),
+        note: validateHandoutNote(payload.note),
+        image,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      room.handouts.set(handout.id, handout);
+      room.handoutImageBytes += bytes;
+      room.handoutRevision += 1;
+      broadcastRoom(room, { includeHandoutImages: true });
+      return { handoutId: handout.id };
+    });
+
+    register(socket, 'handout:atualizar', async (payload = {}) => {
+      const { room, session } = roomForSocket(socket);
+      requireMaster(session);
+      if (!limiter.allow(`handout:update:${session.memberId}`, 60, 60_000)) throw new Error('Muitas alterações de handout.');
+      const handout = room.handouts.get(payload.handoutId);
+      if (!handout) throw new Error('Handout não encontrado.');
+      const updates = {};
+      if (payload.name !== undefined) updates.name = validateHandoutName(payload.name);
+      if (payload.note !== undefined) updates.note = validateHandoutNote(payload.note);
+      if (payload.image !== undefined) {
+        updates.image = validateHandoutImage(payload.image);
+        const nextBytes = room.handoutImageBytes - handoutImageBytes(handout.image) + handoutImageBytes(updates.image);
+        if (nextBytes > MAX_HANDOUT_IMAGE_BYTES_PER_ROOM) throw new Error('A sala atingiu o limite de imagens de handout.');
+        room.handoutImageBytes = nextBytes;
+      }
+      if (!Object.keys(updates).length) throw new Error('Nenhuma alteração informada.');
+      Object.assign(handout, updates, { updatedAt: Date.now() });
+      if (room.presentedHandout?.id === handout.id) {
+        room.presentedHandout = { id: handout.id, name: handout.name, image: handout.image };
+      }
+      room.handoutRevision += 1;
+      broadcastRoom(room, { includeHandoutImages: true });
+      return { handoutId: handout.id };
+    });
+
+    register(socket, 'handout:remover', async (payload = {}) => {
+      const { room, session } = roomForSocket(socket);
+      requireMaster(session);
+      if (!limiter.allow(`handout:remove:${session.memberId}`, 30, 60_000)) throw new Error('Muitas remoções de handout.');
+      const handout = room.handouts.get(payload.handoutId);
+      if (!handout) throw new Error('Handout não encontrado.');
+      room.handouts.delete(handout.id);
+      room.handoutImageBytes -= handoutImageBytes(handout.image);
+      for (const [id, instance] of room.handoutInstances) {
+        if (instance.handoutId === handout.id) room.handoutInstances.delete(id);
+      }
+      if (room.presentedHandout?.id === handout.id) room.presentedHandout = null;
+      room.handoutRevision += 1;
+      broadcastRoom(room, { includeHandoutImages: true });
+      return { handoutId: handout.id };
+    });
+
+    register(socket, 'handout:instancia:criar', async (payload = {}) => {
+      const { room, session } = roomForSocket(socket);
+      requireMaster(session);
+      if (!limiter.allow(`handout:instance:${session.memberId}`, 60, 60_000)) throw new Error('Muitas ações de handout.');
+      const handout = room.handouts.get(payload.handoutId);
+      if (!handout) throw new Error('Handout não encontrado.');
+      if (room.handoutInstances.size >= MAX_HANDOUT_INSTANCES) throw new Error('A sala atingiu o limite de handouts no mapa.');
+      const instance = { id: crypto.randomBytes(8).toString('hex'), handoutId: handout.id, ...validateInstanceGeometry(payload) };
+      room.handoutInstances.set(instance.id, instance);
+      room.handoutRevision += 1;
+      broadcastRoom(room, { includeHandoutImages: true });
+      return { instanceId: instance.id };
+    });
+
+    register(socket, 'handout:instancia:atualizar', async (payload = {}) => {
+      const { room, session } = roomForSocket(socket);
+      requireMaster(session);
+      if (!limiter.allow(`handout:instance:${session.memberId}`, 60, 60_000)) throw new Error('Muitas ações de handout.');
+      const instance = room.handoutInstances.get(payload.instanceId);
+      if (!instance) throw new Error('Handout no mapa não encontrado.');
+      Object.assign(instance, validateInstanceGeometry(payload));
+      room.handoutRevision += 1;
+      broadcastRoom(room, { includeHandoutImages: true });
+      return { instanceId: instance.id };
+    });
+
+    register(socket, 'handout:instancia:remover', async (payload = {}) => {
+      const { room, session } = roomForSocket(socket);
+      requireMaster(session);
+      if (!limiter.allow(`handout:instance:${session.memberId}`, 60, 60_000)) throw new Error('Muitas ações de handout.');
+      const instance = room.handoutInstances.get(payload.instanceId);
+      if (!instance) throw new Error('Handout no mapa não encontrado.');
+      room.handoutInstances.delete(instance.id);
+      room.handoutRevision += 1;
+      broadcastRoom(room, { includeHandoutImages: true });
+      return { instanceId: instance.id };
+    });
+
+    register(socket, 'handout:apresentar', async (payload = {}) => {
+      const { room, session } = roomForSocket(socket);
+      if (!limiter.allow(`handout:present:${session.memberId}`, 60, 60_000)) throw new Error('Muitas ações de handout.');
+      if (typeof payload.present !== 'boolean') throw new Error('Estado de apresentação inválido.');
+      if (!payload.present) {
+        if (session.role !== 'mestre' && room.presentedHandout?.id !== payload.handoutId) {
+          throw new Error('Você não tem permissão para retirar este handout da mesa.');
+        }
+        room.presentedHandout = null;
+      } else {
+        const handoutId = String(payload.handoutId);
+        let source = room.handouts.get(handoutId);
+        if (!source) {
+          const own = [...room.characters.values()].find((character) => (
+            character.ownerId === session.memberId
+            && character.inventory.some((item) => item.handoutId === handoutId && item.image)
+          ));
+          if (!own) throw new Error('Handout não encontrado.');
+          const item = own.inventory.find((entry) => entry.handoutId === handoutId && entry.image);
+          source = { id: handoutId, name: item.name, image: item.image };
+        }
+        room.presentedHandout = { id: handoutId, name: source.name, image: source.image };
+      }
+      room.handoutRevision += 1;
+      broadcastRoom(room, { includeHandoutImages: true });
+      return { presented: room.presentedHandout?.id || null };
+    });
+
+    register(socket, 'handout:guardar', async (payload = {}) => {
+      const { room, session } = roomForSocket(socket);
+      if (!limiter.allow(`handout:store:${session.memberId}`, 20, 10_000)) throw new Error('Muitas ações de handout.');
+      const character = room.characters.get(payload.characterId);
+      if (!character) throw new Error('Personagem não encontrado.');
+      const isMaster = session.role === 'mestre';
+      if (!isMaster && character.ownerId !== session.memberId) throw new Error('Você só pode guardar no seu personagem.');
+      if (!isMaster && !room.characterConfig.allowOwnerEdit) throw new Error('O Mestre não permitiu edição da ficha.');
+      const handoutId = String(payload.handoutId);
+      const instances = [...room.handoutInstances.values()].filter((item) => item.handoutId === handoutId);
+      let source = room.handouts.get(handoutId);
+      if (!source && instances.length) {
+        source = room.handouts.get(instances[0].handoutId)
+          || (instances[0].image ? { id: handoutId, name: instances[0].name || 'Handout', image: instances[0].image } : null);
+      }
+      if (!source || !source.image) throw new Error('Handout não encontrado ou sem imagem.');
+      if (!isMaster && !instances.length) throw new Error('Este handout não está mais no mapa.');
+      const inventory = validateInventory([
+        ...character.inventory,
+        { type: 'document', name: source.name, description: 'Handout encontrado', quantity: 1, image: source.image, handoutId: source.id },
+      ]);
+      const previousInventory = character.inventory;
+      character.inventory = inventory;
+      character.updatedAt = Date.now();
+      if (recomputeCharacterImageBytes(room) > MAX_CHARACTER_IMAGE_BYTES_PER_ROOM) {
+        character.inventory = previousInventory;
+        recomputeCharacterImageBytes(room);
+        throw new Error('A sala atingiu o limite de imagens de personagem/inventário.');
+      }
+      // Remoção do mapa + cópia no inventário na mesma operação síncrona.
+      for (const instance of instances) room.handoutInstances.delete(instance.id);
+      room.handoutRevision += 1;
+      room.characterRevision += 1;
+      broadcastRoom(room, { includeCharacterImages: true, includeHandoutImages: true });
+      return { characterId: character.id, items: inventory.length, removed: instances.length };
+    });
+
+    register(socket, 'handout:compartilhar', async (payload = {}) => {
+      const { room, session } = roomForSocket(socket);
+      if (!limiter.allow(`handout:share:${session.memberId}`, 20, 10_000)) throw new Error('Muitas ações de handout.');
+      const character = room.characters.get(payload.characterId);
+      if (!character) throw new Error('Personagem não encontrado.');
+      const isMaster = session.role === 'mestre';
+      if (!isMaster && character.ownerId !== session.memberId) throw new Error('Você só pode compartilhar do seu personagem.');
+      const item = character.inventory.find((entry) => entry.id === payload.itemId && entry.handoutId);
+      if (!item) throw new Error('Handout não encontrado no inventário.');
+      if (room.handoutInstances.size >= MAX_HANDOUT_INSTANCES) throw new Error('A sala atingiu o limite de handouts no mapa.');
+      const instance = {
+        id: crypto.randomBytes(8).toString('hex'),
+        handoutId: item.handoutId,
+        ...validateInstanceGeometry({ x: 90, y: 90, width: 8, height: 8 }),
+      };
+      if (!room.handouts.has(item.handoutId)) {
+        instance.image = item.image;
+        instance.name = item.name;
+      }
+      room.handoutInstances.set(instance.id, instance);
+      room.handoutRevision += 1;
+      broadcastRoom(room, { includeHandoutImages: true });
+      return { instanceId: instance.id };
+    });
+
     register(socket, 'sala:expulsar', async (payload = {}) => {
       const { room, session } = roomForSocket(socket);
       requireMaster(session);
@@ -1086,10 +1646,12 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       }
       room.voiceMembers.delete(target.memberId);
       room.members.delete(target.memberId);
+      releaseCharacters(room, target.memberId);
       for (const [tokenId, token] of room.tokens) {
         if (token.ownerId !== target.memberId) continue;
         if (token.image) room.tokenImageBytes -= Buffer.byteLength(token.image.slice(token.image.indexOf(',') + 1), 'base64');
         room.tokens.delete(tokenId);
+        unlinkCharacterToken(room, tokenId);
       }
       room.memberRevision += 1;
       pushMessage(room, {
@@ -1134,10 +1696,12 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       sessions.delete(session.sessionToken);
       removeVoiceMember(room, session.memberId);
       room.members.delete(session.memberId);
+      releaseCharacters(room, session.memberId);
       for (const [tokenId, token] of room.tokens) {
         if (token.ownerId !== session.memberId) continue;
         if (token.image) room.tokenImageBytes -= Buffer.byteLength(token.image.slice(token.image.indexOf(',') + 1), 'base64');
         room.tokens.delete(tokenId);
+        unlinkCharacterToken(room, tokenId);
       }
       room.memberRevision += 1;
       socket.data.sessionToken = null;
@@ -1186,6 +1750,15 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       editHistory: { past: [], future: [] },
       diceButtons: [],
       voiceMembers: new Map(),
+      characters: new Map(),
+      characterConfig: { allowPlayerCreate: true, allowOwnerEdit: true },
+      characterImageBytes: 0,
+      characterRevision: 0,
+      handouts: new Map(),
+      handoutInstances: new Map(),
+      presentedHandout: null,
+      handoutImageBytes: 0,
+      handoutRevision: 0,
       memberRevision: 0,
       messageRevision: 0,
       messages: [],
@@ -1245,6 +1818,10 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       diceButtons: room.diceButtons,
       walls: room.walls,
       doorsInteractive: room.doorsInteractive,
+      characters: [...room.characters.values()],
+      characterConfig: room.characterConfig,
+      handouts: [...room.handouts.values()],
+      handoutInstances: [...room.handoutInstances.values()],
       vision: {
         fogEnabled: room.fog.enabled,
         fogColor: room.fog.color,
@@ -1315,6 +1892,34 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
     room.walls = restored.walls.map((wall) => ({ ...wall }));
     room.doorsInteractive = restored.doorsInteractive;
     room.editHistory = { past: [], future: [] };
+    const characters = new Map();
+    for (const character of restored.characters) {
+      const owners = character.ownerName ? (membersByName.get(character.ownerName) || []) : [];
+      const owner = owners.length === 1 ? owners[0] : null;
+      characters.set(character.id, {
+        ...character,
+        ownerId: owner?.memberId || null,
+        ownerName: owner?.name || null,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+    }
+    for (const character of characters.values()) {
+      if (character.tokenId && !room.tokens.has(character.tokenId)) character.tokenId = null;
+    }
+    room.characters = characters;
+    recomputeCharacterImageBytes(room);
+    room.characterConfig = { ...restored.characterConfig };
+    room.characterRevision += 1;
+    room.handouts = new Map(restored.handouts.map((handout) => [handout.id, {
+      ...handout, createdAt: Date.now(), updatedAt: Date.now(),
+    }]));
+    room.handoutInstances = new Map(restored.handoutInstances.map((instance) => [instance.id, { ...instance }]));
+    room.presentedHandout = null;
+    room.handoutImageBytes = [...room.handouts.values()].reduce((sum, handout) => (
+      sum + (handout.image ? Buffer.byteLength(handout.image.slice(handout.image.indexOf(',') + 1), 'base64') : 0)
+    ), 0);
+    room.handoutRevision += 1;
     broadcastRoom(room, { includeBackground: true, includeTokenImages: true, includeWalls: true });
     return snapshot(room, session.memberId);
   }

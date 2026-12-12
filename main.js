@@ -108,7 +108,7 @@ ipcMain.handle('vtt:load-acm', async (event, socketId) => {
   if (canceled || !filePaths[0]) return { canceled: true };
   const filePath = filePaths[0];
   const info = await fs.stat(filePath);
-  if (!info.isFile() || info.size > 10 * 1024 * 1024) throw new Error('O arquivo ACM excede 10 MB.');
+  if (!info.isFile() || info.size > 100 * 1024 * 1024) throw new Error('O arquivo ACM excede 100 MB.');
   const archive = await fs.readFile(filePath);
   const state = server.importAcm(socketId, archive);
   return { loaded: true, fileName: path.basename(filePath), state };

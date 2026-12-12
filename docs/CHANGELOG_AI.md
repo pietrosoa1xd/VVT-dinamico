@@ -1,5 +1,43 @@
 # Alterações da implementação
 
+## Morgan — Etapa 2: inventário, dados de ficha e handouts — 2026-12-12
+
+- Movimentação: qualquer participante pode mover token visível; personagens ocultos continuam protegidos e mover não concede edição. Validação no servidor.
+- Ficha reorganizada em abas (Ficha, Inventário, Dados, Token), com campo de texto longo (textarea) para anotações.
+- Inventário por personagem: itens com nome, descrição, quantidade e informação extra, com reordenação e remoção.
+- Botões de dados por personagem, com fórmula validada pelo parser seguro existente; rolagem integrada ao chat/histórico.
+- Handouts: biblioteca do Mestre (título, descrição, texto, imagem), revelação controlada, apresentação “na mesa”, banner no mapa e visualizador; jogadores só recebem handouts revelados.
+- ACM v11: persiste inventário, botões de dados e handouts (com imagens em `handouts/`); v1–v10 continuam carregando com defaults.
+- Testes: 136/136; navegador validou abas, notas multilinha, inventário, rolagem e fluxo completo de handout.
+
+## Morgan — painel dedicado e token integrado ao personagem — 2026-12-12
+
+- A área de personagens saiu do painel de chat e virou um painel dedicado sobre o mapa, aberto pelo botão **Personagens**, com lista, editor de ficha, token e administração.
+- Personagens ganharam imagem própria, configuração de token (cor, tamanho, exibição) e associação persistente `tokenId`.
+- Novos fluxos no servidor: colocar/sincronizar/remover o token de um personagem; ao remover o token, o personagem permanece e pode ser recolocado sem duplicação.
+- O token associado herda nome, imagem, cor, tamanho e modo de exibição do personagem; alterações na ficha são sincronizadas.
+- ACM v10: persistência de `tokenId`, imagem do personagem (asset `personagens/`) e `tokenConfig`; v1–v9 continuam carregando com defaults. Limites de ZIP ampliados apenas o necessário para o novo asset.
+- Corrigido: o seletor de dono não incluía o Mestre e salvava um personagem do Mestre como “sem dono”.
+- Testes: 131/131; navegador validou criação com imagem, colocação, sincronização, remoção e recolocação.
+
+## Morgan — fundação de personagens, fichas e permissões — 2026-12-12
+
+- Novo `lib/character.js`: validação de nome, visibilidade, sistema de ficha, campos tipados (texto, número, fórmula), limites e regra de visibilidade por papel.
+- Servidor: personagens por sala com dono, visibilidade (`public`, `owner`, `master`), ficha universal, configuração de permissões e eventos `personagem:criar/atualizar/atribuir/remover/config`, todos validados e limitados.
+- Privacidade: o snapshot filtra personagens por membro/papel; dados privados não vão para jogadores não autorizados.
+- Ao sair ou ser expulso, o personagem fica sem dono para o Mestre reatribuir.
+- ACM v9: persiste personagens, fichas, dono (por nome) e configuração da campanha; v1–v8 continuam carregando com valores padrão.
+- Interface: lista de personagens, ficha editável com campos dinâmicos, controles do Mestre para visibilidade, atribuição e permissões, adaptada a desktop e celular.
+- Testes: 129/129; navegador validou criação/edição pelo jogador, privacidade, atribuição e configuração ao vivo.
+
+## Integridade da trajetória autoritativa e varredura contínua de portas — 2026-12-12
+
+- O cliente não envia mais `intentX/intentY`: envia apenas o ponto desejado. O servidor resolve uma única trajetória (paredes, portas e tokens) e deriva dela posição final, contato e impulso. A predição local continua no cliente.
+- Movimentos contra paredes/portas passam a ser resolvidos até o contato pelo servidor (antes eram recusados); os testes foram atualizados para o comportamento físico.
+- `doorSweepHitsToken()` deixou de amostrar 9 ângulos: agora calcula o intervalo angular de cada aresta do quadrado do token a partir da dobradiça, com alcance radial e espessura, cobrindo o arco completo.
+- Histórico continua unificado; ACM permanece v8 (nenhum campo novo).
+- Testes: 120/120; caso crítico entre amostras coberto em unidade e integração.
+
 ## Fechamento de portas por duplo clique e hitbox da folha — 2026-12-12
 
 - A detecção de porta agora considera tanto o vão quanto a folha no ângulo atual; antes, com a porta aberta e girada, o usuário apontava para a folha visível e o sistema não encontrava a porta.
@@ -15,6 +53,16 @@
 - Impulso: ao colidir, o servidor calcula o contato, a velocidade pretendida e as massas; o token atingido é empurrado/arremessado respeitando paredes, portas e demais tokens, com limite de deslocamento e cooldown. O cliente envia também a intenção do movimento para que o impacto seja calculado mesmo quando a posição já está no contato.
 - O token atingido é animado no cliente pelo evento `token:empurrado`; a posição final vem do snapshot autoritativo.
 - Testes: 115/115; navegador validou hover, clique simples sem efeito, abertura por duplo clique e deslocamento por impulso sem sobreposição.
+
+## Dados multi-grupo, inventário tipado, handouts visuais e barra da mesa — 2026-12-12
+
+- Parser central aceita múltiplos grupos (`1d4+1d6+1d10`, `2d6+1d20+3`, `3d8+2d6-2`) mantendo a forma antiga para um grupo; chat e botões usam o mesmo parser.
+- Inventário tipado: item, arma, equipamento, consumível, documento/pista e personalizado; armas com fórmulas de ataque/dano, tipo de dano, alcance, crítico e botões próprios de rolagem.
+- Ficha com abas, anotações em texto longo, inventário e botões de dados; handouts encontrados podem ser guardados no inventário.
+- Handouts reformulados: a imagem é o conteúdo; biblioteca privada do Mestre, miniaturas, instâncias no mapa com movimento/redimensionamento, apresentação na mesa e cópias independentes no inventário dos jogadores.
+- Barra superior: controles de token avulso movidos para “Tokens avulsos” no painel de handouts; gerenciamento de fundo em destaque, com remoção de fundo.
+- ACM v12: novos campos de ficha, itens tipados com imagens, handouts como imagens e instâncias; v1–v11 compatíveis.
+- Testes: 137/137; navegador validou dados multi-grupo, rolagem de arma e handout no mapa.
 
 ## Atalhos do editor centralizados e painel de ajuda — 2026-12-12
 

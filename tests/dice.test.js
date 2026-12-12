@@ -13,6 +13,37 @@ test('parser limita dados, lados e modificador sem eval', () => {
   }
 });
 
+test('múltiplos grupos de dados são somados com modificadores', () => {
+  const sequence = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+  let index = 0;
+  const rng = (min, max) => {
+    const value = sequence[index % sequence.length];
+    index += 1;
+    return Math.min(max - 1, Math.max(min, value));
+  };
+  const result = rollDice('1d4+1d6+1d10', rng);
+  assert.deepEqual(result.rolls, [1, 2, 3]);
+  assert.equal(result.total, 6);
+  assert.deepEqual(result.groups.map((group) => `${group.count}d${group.sides}`), ['1d4', '1d6', '1d10']);
+
+  const negative = rollDice('3d8+2d6-2', () => 3);
+  assert.deepEqual(negative.rolls, [3, 3, 3, 3, 3]);
+  assert.equal(negative.total, 13);
+
+  const mixed = rollDice('2d6+1d20+3', () => 1);
+  assert.equal(mixed.total, 6);
+
+  for (const expression of ['1d4+1d6', '1d4+1d6+1d10', '2d6+1d20+3', '3d8+2d6-2', '1d20+5', '4d6']) {
+    assert.ok(parseDice(expression).groups.length >= 1);
+  }
+  for (const expression of [
+    '1d4+', '1d4+0d6', '60d6+1d6', '1d6-1d8',
+    '1d4+1d6+1d8+1d10+1d12+1d20+1d100+1d4+1d6+1d8+1d10',
+  ]) {
+    assert.throws(() => parseDice(expression));
+  }
+});
+
 test('servidor rejeita rolagem inválida e calcula resultado oficial', async (t) => {
   const server = await startTestServer(t);
   const { socket: master, room } = await createMaster(server);

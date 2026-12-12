@@ -64,9 +64,8 @@ test('parede bloqueia travessia e token não pode terminar sobre ela', async (t)
   const token = await emit(player, 'token:add', { name: 'Batedor', x: 5, y: 15, color: '#44aa77' });
 
   const blocked = await emit(player, 'token:mover', { tokenId: token.tokenId, x: 15, y: 15 });
-  assert.equal(blocked.ok, false);
-  assert.match(blocked.error, /parede|porta/iu);
-  assert.deepEqual({ x: server.rooms.get(room.roomId).tokens.get(token.tokenId).x }, { x: 5 });
+  assert.equal(blocked.ok, true, 'o servidor resolve o movimento até o contato');
+  assert.ok(server.rooms.get(room.roomId).tokens.get(token.tokenId).x < 10, 'não atravessa a parede');
 
   const allowed = await emit(player, 'token:mover', { tokenId: token.tokenId, x: 5, y: 19 });
   assert.equal(allowed.ok, true);
@@ -88,7 +87,9 @@ test('porta fechada bloqueia, aberta libera; jogador só altera se o Mestre perm
   assert.equal(door.ok, true);
   const token = await emit(player, 'token:add', { name: 'Batedor', x: 5, y: 15, color: '#44aa77' });
 
-  assert.equal((await emit(player, 'token:mover', { tokenId: token.tokenId, x: 15, y: 15 })).ok, false);
+  const stoppedByDoor = await emit(player, 'token:mover', { tokenId: token.tokenId, x: 15, y: 15 });
+  assert.equal(stoppedByDoor.ok, true);
+  assert.ok(server.rooms.get(room.roomId).tokens.get(token.tokenId).x < 10, 'porta fechada bloqueia');
   assert.equal((await emit(player, 'porta:estado', { id: door.wallId, open: true })).ok, false, 'jogador não altera porta sem permissão');
   assert.equal((await emit(master, 'porta:estado', { id: door.wallId, open: true })).ok, true);
   await new Promise((resolve) => setTimeout(resolve, 320));
@@ -137,12 +138,96 @@ test('porta não abre por contato: o token para e ela continua fechada', async (
   assert.equal(door.ok, true);
   const token = await emit(player, 'token:add', { name: 'Batedor', x: 5, y: 15, color: '#44aa77' });
   const contact = await emit(player, 'token:mover', { tokenId: token.tokenId, x: 15, y: 15 });
-  assert.equal(contact.ok, false, 'o movimento para no contato');
+  assert.equal(contact.ok, true);
+  assert.ok(server.rooms.get(room.roomId).tokens.get(token.tokenId).x < 10, 'o movimento para no contato');
   assert.equal(server.rooms.get(room.roomId).walls.find((wall) => wall.id === door.wallId).open, false,
     'a porta não abre por contato');
   assert.equal((await emit(master, 'porta:estado', { id: door.wallId, open: true })).ok, true);
   await new Promise((resolve) => setTimeout(resolve, 320));
   assert.equal((await emit(player, 'token:mover', { tokenId: token.tokenId, x: 15, y: 15 })).ok, true);
+  master.close();
+  player.close();
+});
+
+test('fechar porta detecta token entre as antigas amostras do arco', async (t) => {
+  const server = await startTestServer(t);
+  const { socket: master, room } = await createMaster(server);
+  const { socket: player } = await joinRoom(server, room.roomId, 'Jogador');
+  await emit(master, 'mapa:modo', { snapToGrid: false });
+  const door = await emit(master, 'paredes:adicionar', {
+    kind: 'porta', x1: 50, y1: 50, x2: 50, y2: 62, thickness: 0.15, openAngle: 90, hinge: 'start', openDirection: 1,
+  });
+  await emit(master, 'porta:estado', { id: door.wallId, open: true });
+  await new Promise((resolve) => setTimeout(resolve, 320));
+  // Pequeno token entre as antigas amostras: ângulo relativo 84,375°, raio 10.
+  const center = { x: 50 + Math.cos(174.375 * Math.PI / 180) * 10, y: 50 + Math.sin(174.375 * Math.PI / 180) * 10 };
+  const token = await emit(player, 'token:add', { name: 'Pequeno', x: center.x - 0.5, y: center.y - 0.5, size: 0.5, color: '#44aa77' });
+  assert.equal(token.ok, true);
+  const close = await emit(master, 'porta:estado', { id: door.wallId, open: false });
+  assert.equal(close.ok, false, 'a varredura contínua encontra o token');
+  assert.equal(server.rooms.get(room.roomId).walls.find((wall) => wall.id === door.wallId).open, true);
+  await emit(player, 'token:remover', { tokenId: token.tokenId });
+  assert.equal((await emit(master, 'porta:estado', { id: door.wallId, open: false })).ok, true, 'fecha após retirar o token');
+  master.close();
+  player.close();
+});
+
+test('intenção manipulada não gera empurrão sem deslocamento autoritativo', async (t) => {
+  const server = await startTestServer(t);
+  const { socket: master, room } = await createMaster(server);
+  const { socket: player } = await joinRoom(server, room.roomId, 'Jogador');
+  await emit(master, 'mapa:modo', { snapToGrid: false });
+  const a = await emit(player, 'token:add', { name: 'A', x: 10, y: 10, color: '#44aa77' });
+  const b = await emit(player, 'token:add', { name: 'B', x: 11, y: 10, color: '#aa55cc' });
+  const before = server.rooms.get(room.roomId).tokens.get(b.tokenId).x;
+  const result = await emit(player, 'token:mover', { tokenId: a.tokenId, x: 10, y: 10, intentX: 30, intentY: 10 });
+  assert.equal(result.ok, true);
+  assert.equal(server.rooms.get(room.roomId).tokens.get(b.tokenId).x, before, 'sem mover A, B não pode ser empurrado');
+
+  const across = await emit(player, 'token:mover', { tokenId: a.tokenId, x: 15, y: 10 });
+  assert.equal(across.ok, true);
+  const tokens = server.rooms.get(room.roomId).tokens;
+  assert.equal(tokensOverlap(tokens.get(a.tokenId), tokens.get(b.tokenId)), false, 'resolução autoritativa impede sobreposição');
+
+  assert.equal((await emit(player, 'token:mover', { tokenId: a.tokenId, x: 999, y: 10 })).ok, false, 'fora dos limites é rejeitado');
+  master.close();
+  player.close();
+});
+
+test('colisões consecutivas entre três tokens permanecem consistentes', async (t) => {
+  const server = await startTestServer(t);
+  const { socket: master, room } = await createMaster(server);
+  const { socket: player } = await joinRoom(server, room.roomId, 'Jogador');
+  await emit(master, 'mapa:modo', { snapToGrid: false });
+  const a = await emit(player, 'token:add', { name: 'A', x: 5, y: 5, color: '#44aa77' });
+  const b = await emit(player, 'token:add', { name: 'B', x: 8, y: 5, color: '#aa55cc' });
+  const c = await emit(player, 'token:add', { name: 'C', x: 11, y: 5, color: '#d7a95b' });
+  const cBefore = server.rooms.get(room.roomId).tokens.get(c.tokenId).x;
+  await emit(player, 'token:mover', { tokenId: a.tokenId, x: 20, y: 5 });
+  const tokens = [...server.rooms.get(room.roomId).tokens.values()];
+  for (let first = 0; first < tokens.length; first += 1) {
+    for (let second = first + 1; second < tokens.length; second += 1) {
+      assert.equal(tokensOverlap(tokens[first], tokens[second]), false);
+    }
+  }
+  assert.ok(server.rooms.get(room.roomId).tokens.get(c.tokenId).x >= cBefore, 'C não é arrastado para trás');
+  master.close();
+  player.close();
+});
+
+test('token sobreposto por arquivo antigo consegue se separar', async (t) => {
+  const server = await startTestServer(t);
+  const { socket: master, room } = await createMaster(server);
+  const { socket: player } = await joinRoom(server, room.roomId, 'Jogador');
+  await emit(master, 'mapa:modo', { snapToGrid: false });
+  const a = await emit(player, 'token:add', { name: 'A', x: 10, y: 10, color: '#44aa77' });
+  const b = await emit(player, 'token:add', { name: 'B', x: 20, y: 10, color: '#aa55cc' });
+  // Simula um ACM legado com tokens empilhados.
+  const stored = server.rooms.get(room.roomId).tokens.get(b.tokenId);
+  stored.x = 10;
+  stored.y = 10;
+  assert.equal((await emit(player, 'token:mover', { tokenId: b.tokenId, x: 12, y: 10 })).ok, true);
+  assert.equal(tokensOverlap(server.rooms.get(room.roomId).tokens.get(a.tokenId), server.rooms.get(room.roomId).tokens.get(b.tokenId)), false);
   master.close();
   player.close();
 });

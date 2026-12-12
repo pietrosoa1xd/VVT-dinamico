@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const { createMaster, emit, joinRoom, startTestServer } = require('./helpers');
 const { tokensOverlap } = require('../lib/token-collision');
 
-test('jogador cria e move seu token, mas não controla o token alheio', async (t) => {
+test('jogador move qualquer token visível, mas só edita o próprio', async (t) => {
   const server = await startTestServer(t);
   const { socket: master, room } = await createMaster(server);
   const { socket: player } = await joinRoom(server, room.roomId, 'Jogador');
@@ -13,8 +13,10 @@ test('jogador cria e move seu token, mas não controla o token alheio', async (t
   const playerToken = await emit(player, 'token:add', { name: 'Guerreiro', x: 3, y: 4, color: '#44aa77' });
   assert.equal(masterToken.ok, true);
   assert.equal(playerToken.ok, true);
-  const denied = await emit(player, 'token:mover', { tokenId: masterToken.tokenId, x: 5, y: 6 });
-  assert.equal(denied.ok, false);
+  const movedOther = await emit(player, 'token:mover', { tokenId: masterToken.tokenId, x: 7, y: 7 });
+  assert.equal(movedOther.ok, true, 'qualquer participante move token visível');
+  const editDenied = await emit(player, 'token:atualizar', { tokenId: masterToken.tokenId, name: 'Tomado' });
+  assert.equal(editDenied.ok, false, 'mover não concede edição');
   const moved = await emit(player, 'token:mover', { tokenId: playerToken.tokenId, x: 5, y: 6 });
   assert.deepEqual({ ok: moved.ok, x: moved.x, y: moved.y }, { ok: true, x: 5, y: 6 });
   const outOfRange = await emit(player, 'token:mover', { tokenId: playerToken.tokenId, x: 201, y: 6 });
@@ -261,6 +263,7 @@ test('colisão rejeita sobreposição atomicamente e movimento snap que criaria 
   assert.equal((await emit(master, 'token:atualizar', { tokenId: second.tokenId, collision: true })).ok, true);
 
   const beforeSecond = { x: server.rooms.get(room.roomId).tokens.get(second.tokenId).x };
+  await emit(player, 'token:mover', { tokenId: first.tokenId, x: 0.5, y: 2 });
   const stopped = await emit(player, 'token:mover', { tokenId: first.tokenId, x: 1.5, y: 2 });
   assert.equal(stopped.ok, true, 'o movimento é resolvido fisicamente, sem erro');
   const afterImpact = server.rooms.get(room.roomId);

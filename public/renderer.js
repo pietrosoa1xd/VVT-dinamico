@@ -50,6 +50,12 @@ let hoveredDoorId = null;
 let lastDoorAction = null;
 let lastTouchTap = null;
 let touchStart = null;
+let selectedCharacterId = null;
+let characterTab = 'sheet';
+let selectedHandoutId = null;
+let selectedHandoutInstanceId = null;
+let pendingHandoutId = null;
+let handoutDrag = null;
 const doorAnimations = new Map();
 const pushAnimations = new Map();
 let currentBackground = null;
@@ -68,6 +74,32 @@ let voiceMeter = null;
 let voiceMeterFrame = null;
 const voicePeers = new Map();
 const pendingIceCandidates = new Map();
+
+function showDicePopup({ label, groups, total }) {
+  const container = byId('dice-popups');
+  if (!container) return;
+  const card = document.createElement('div');
+  card.className = 'dice-popup';
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'icon-button';
+  close.textContent = '×';
+  close.setAttribute('aria-label', 'Fechar resultado');
+  close.addEventListener('click', () => card.remove());
+  const title = document.createElement('strong');
+  title.textContent = label || 'Rolagem';
+  const detail = document.createElement('div');
+  detail.textContent = Array.isArray(groups) && groups.length
+    ? groups.map((group) => `${group.count}d${group.sides} [${group.rolls.join(', ')}]`).join(' + ')
+    : 'Resultado';
+  const totalLine = document.createElement('div');
+  totalLine.className = 'dice-popup-total';
+  totalLine.textContent = `Total: ${total}`;
+  card.append(close, title, detail, totalLine);
+  container.append(card);
+  while (container.children.length > 3) container.firstElementChild.remove();
+  setTimeout(() => card.remove(), 6000);
+}
 
 function notify(message, isError = false) {
   const notice = byId('notice');
@@ -222,6 +254,8 @@ function showTable(state) {
   const previous = roomState;
   const previousRoomId = previous?.id;
   const previousMembers = previous?.memberRevision;
+  const previousCharacters = previous?.characterRevision;
+  const previousHandouts = previous?.handoutRevision;
   const previousMessages = previous?.messageRevision;
   const previousDiceButtons = JSON.stringify(previous?.diceButtons || []);
   const previousDiceMethod = previous?.diceMethod;
@@ -229,10 +263,33 @@ function showTable(state) {
   const tokens = state.tokens.map((token) => Object.hasOwn(token, 'image')
     ? token
     : { ...token, image: oldTokens.get(token.id)?.image || null });
+  const oldCharacters = new Map((previous?.characters || []).map((character) => [character.id, character]));
+  const characters = (state.characters || []).map((character) => Object.hasOwn(character, 'image')
+    ? character
+    : { ...character, image: oldCharacters.get(character.id)?.image || null });
+  const oldHandouts = new Map((previous?.handouts || []).map((handout) => [handout.id, handout]));
+  const handouts = (state.handouts || []).map((handout) => Object.hasOwn(handout, 'image')
+    ? handout
+    : { ...handout, image: oldHandouts.get(handout.id)?.image || null });
+  const oldAssets = new Map((previous?.handoutAssets || []).map((asset) => [asset.id, asset]));
+  const handoutAssets = (state.handoutAssets || []).map((asset) => Object.hasOwn(asset, 'image')
+    ? asset
+    : { ...asset, image: oldAssets.get(asset.id)?.image || null });
+  let presentedHandout = state.presentedHandout;
+  if (presentedHandout && !Object.hasOwn(presentedHandout, 'image')) {
+    presentedHandout = {
+      ...presentedHandout,
+      image: oldAssets.get(presentedHandout.id)?.image || previous?.presentedHandout?.image || null,
+    };
+  }
   roomState = {
     ...previous,
     ...state,
     tokens,
+    characters,
+    handouts,
+    handoutAssets,
+    presentedHandout,
     walls: Object.hasOwn(state, 'walls') ? state.walls : previous?.walls || [],
     fundo: Object.hasOwn(state, 'fundo') ? state.fundo : previous?.fundo || null,
   };
@@ -260,6 +317,8 @@ function showTable(state) {
     cameraCentered = false;
     selectedTokenId = null;
     selectedWallId = null;
+    selectedCharacterId = null;
+    selectedHandoutId = null;
     wallDraft = null;
     byId('wall-tool').value = 'none';
   }
@@ -271,6 +330,9 @@ function showTable(state) {
   const isMaster = state.mestre?.memberId === state.meuMemberId;
   byId('role-label').textContent = isMaster ? 'Mestre' : 'Jogador';
   byId('background-button').hidden = !isMaster;
+  byId('remove-background').hidden = !isMaster;
+  byId('token-tools').hidden = !isMaster;
+  byId('background-status').textContent = roomState.fundo ? 'Fundo carregado' : 'Sem fundo';
   byId('movement-mode').disabled = !isMaster;
   byId('vision-admin-controls').hidden = !isMaster;
   byId('wall-admin-controls').hidden = !isMaster;
@@ -297,6 +359,8 @@ function showTable(state) {
     renderMembers();
     renderVoiceStatus();
   }
+  if (previousCharacters !== roomState.characterRevision || previousRoomId !== state.id) renderCharacters();
+  if (previousHandouts !== roomState.handoutRevision || previousRoomId !== state.id) renderHandouts();
   if (previousMessages !== roomState.messageRevision || previousRoomId !== state.id) renderChat();
   const diceKey = JSON.stringify([roomState.diceButtons || [], roomState.diceMethod || 'escrita', isMaster, state.id]);
   if (previousDiceButtons !== JSON.stringify(roomState.diceButtons || []) || previousDiceMethod !== roomState.diceMethod
@@ -398,6 +462,811 @@ function renderMembers() {
   }
 }
 
+const CHARACTER_VISIBILITY_LABELS = { public: 'Todos', owner: 'Dono', master: 'Mestre' };
+
+function selectedCharacter() {
+  return (roomState?.characters || []).find((character) => character.id === selectedCharacterId) || null;
+}
+
+function characterFieldRow(field, editable) {
+  const row = document.createElement('div');
+  row.className = 'character-field';
+  if (field.id) row.dataset.fieldId = field.id;
+  const key = document.createElement('input');
+  key.value = field.key || '';
+  key.placeholder = 'chave';
+  key.maxLength = 32;
+  const label = document.createElement('input');
+  label.value = field.label || '';
+  label.placeholder = 'rótulo';
+  label.maxLength = 48;
+  const type = document.createElement('select');
+  for (const [value, text] of [['text', 'Texto'], ['number', 'Número'], ['formula', 'Fórmula'], ['longtext', 'Texto longo']]) {
+    type.append(new Option(text, value));
+  }
+  type.value = field.type || 'text';
+  const valueCell = document.createElement('div');
+  valueCell.className = 'character-field-value';
+  const buildValue = (typeName, currentValue) => {
+    valueCell.replaceChildren();
+    row.classList.toggle('wide', typeName === 'longtext');
+    if (typeName === 'longtext') {
+      const area = document.createElement('textarea');
+      area.rows = 4;
+      area.value = String(currentValue ?? '');
+      area.disabled = !editable;
+      valueCell.append(area);
+    } else {
+      const input = document.createElement('input');
+      input.type = typeName === 'number' ? 'number' : 'text';
+      if (typeName === 'number') input.step = 'any';
+      input.value = String(currentValue ?? '');
+      input.disabled = !editable;
+      valueCell.append(input);
+    }
+  };
+  buildValue(type.value, field.value);
+  type.addEventListener('change', () => {
+    const previous = valueCell.querySelector('input, textarea')?.value ?? '';
+    buildValue(type.value, previous);
+  });
+  const remove = document.createElement('button');
+  remove.type = 'button';
+  remove.className = 'quiet-button character-field-remove';
+  remove.textContent = '×';
+  remove.setAttribute('aria-label', 'Remover campo');
+  remove.addEventListener('click', () => row.remove());
+  for (const element of [key, label, type, remove]) element.disabled = !editable;
+  row.append(key, label, type, valueCell, remove);
+  return row;
+}
+
+function inventoryRow(item, editable) {
+  const card = document.createElement('div');
+  card.className = 'inventory-card';
+  if (item.id) card.dataset.itemId = item.id;
+  if (item.image) card.dataset.image = item.image;
+  if (item.handoutId) card.dataset.handoutId = item.handoutId;
+
+  const row = document.createElement('div');
+  row.className = 'inventory-row';
+  const type = document.createElement('select');
+  type.className = 'inventory-type';
+  for (const [value, label] of [['item', 'Item'], ['weapon', 'Arma'], ['equipment', 'Equipamento'], ['consumable', 'Consumível'], ['document', 'Documento/pista'], ['custom', 'Personalizado']]) {
+    type.append(new Option(label, value));
+  }
+  type.value = item.type || 'item';
+  const name = document.createElement('input');
+  name.className = 'inventory-name';
+  name.placeholder = 'Item';
+  name.value = item.name || '';
+  const quantity = document.createElement('input');
+  quantity.className = 'inventory-quantity';
+  quantity.type = 'number';
+  quantity.min = '1';
+  quantity.max = '9999';
+  quantity.value = String(item.quantity ?? 1);
+  const up = document.createElement('button');
+  up.type = 'button';
+  up.className = 'quiet-button';
+  up.textContent = '↑';
+  up.setAttribute('aria-label', 'Mover item para cima');
+  up.addEventListener('click', () => { if (card.previousElementSibling) card.parentNode.insertBefore(card, card.previousElementSibling); });
+  const down = document.createElement('button');
+  down.type = 'button';
+  down.className = 'quiet-button';
+  down.textContent = '↓';
+  down.setAttribute('aria-label', 'Mover item para baixo');
+  down.addEventListener('click', () => { if (card.nextElementSibling) card.parentNode.insertBefore(card.nextElementSibling, card); });
+  const remove = document.createElement('button');
+  remove.type = 'button';
+  remove.className = 'quiet-button';
+  remove.textContent = '×';
+  remove.setAttribute('aria-label', 'Remover item');
+  remove.addEventListener('click', () => card.remove());
+  row.append(type, name, quantity, up, down, remove);
+
+  const details = document.createElement('details');
+  details.className = 'inventory-details';
+  const summary = document.createElement('summary');
+  summary.textContent = 'Detalhes';
+  details.append(summary);
+  const description = document.createElement('input');
+  description.className = 'inventory-description';
+  description.placeholder = 'Descrição';
+  description.value = item.description || '';
+  const extra = document.createElement('input');
+  extra.className = 'inventory-extra';
+  extra.placeholder = 'Informação extra';
+  extra.value = item.extra || '';
+  const properties = document.createElement('textarea');
+  properties.className = 'inventory-properties';
+  properties.rows = 2;
+  properties.placeholder = 'Propriedades: chave=valor por linha';
+  properties.value = (item.properties || []).map((property) => `${property.key}=${property.value}`).join('\n');
+  details.append(description, extra);
+
+  const weapon = document.createElement('div');
+  weapon.className = 'inventory-weapon';
+  const weaponInput = (className, placeholder, value) => {
+    const input = document.createElement('input');
+    input.className = className;
+    input.placeholder = placeholder;
+    input.value = value || '';
+    return input;
+  };
+  weapon.append(
+    weaponInput('inventory-attack', 'Ataque: 1d20+3', item.weapon?.attack),
+    weaponInput('inventory-damage', 'Dano: 1d8+2', item.weapon?.damage),
+    weaponInput('inventory-damage-type', 'Tipo de dano', item.weapon?.damageType),
+    weaponInput('inventory-range', 'Alcance', item.weapon?.range),
+    weaponInput('inventory-crit', 'Crítico', item.weapon?.crit),
+  );
+  const roll = (kind, label) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'quiet-button';
+    button.textContent = label;
+    button.disabled = !item.id;
+    button.addEventListener('click', async () => {
+      if (!selectedCharacterId || !item.id) return notify('Salve a ficha antes de rolar.', true);
+      try {
+        const response = await emitAck('personagem:rolar-item', { characterId: selectedCharacterId, itemId: item.id, kind });
+        showDicePopup({ label: `${item.name} (${kind === 'attack' ? 'ataque' : 'dano'})`, groups: response.grupos, total: response.total });
+      } catch (error) { notify(error.message, true); }
+    });
+    return button;
+  };
+  weapon.append(roll('attack', 'Atacar'), roll('damage', 'Dano'));
+  details.append(weapon, properties);
+  if (item.handoutId) {
+    const share = document.createElement('button');
+    share.type = 'button';
+    share.className = 'quiet-button';
+    share.textContent = 'Compartilhar';
+    share.disabled = !item.id;
+    share.addEventListener('click', async () => {
+      if (!selectedCharacterId || !item.id) return notify('Salve a ficha antes de compartilhar.', true);
+      share.disabled = true;
+      try {
+        await emitAck('handout:compartilhar', { characterId: selectedCharacterId, itemId: item.id });
+        notify('Handout compartilhado novamente com a mesa.');
+      } catch (error) { notify(error.message, true); }
+      finally { share.disabled = false; }
+    });
+    details.append(share);
+  }
+
+  const syncType = () => {
+    weapon.hidden = type.value !== 'weapon';
+    properties.hidden = ['item', 'weapon', 'document'].includes(type.value);
+  };
+  type.addEventListener('change', syncType);
+  syncType();
+
+  for (const element of [type, name, quantity, up, down, remove, description, extra, properties, ...weapon.querySelectorAll('input')]) {
+    element.disabled = !editable;
+  }
+  card.append(row, details);
+  return card;
+}
+
+function characterDieRow(button, editable) {
+  const row = document.createElement('div');
+  row.className = 'character-die-row';
+  if (button.id) row.dataset.buttonId = button.id;
+  const name = document.createElement('input');
+  name.placeholder = 'Nome (ex.: Percepção)';
+  name.value = button.name || '';
+  const formula = document.createElement('input');
+  formula.placeholder = 'Fórmula (ex.: 1d20+3)';
+  formula.value = button.formula || '';
+  const roll = document.createElement('button');
+  roll.type = 'button';
+  roll.className = 'quiet-button';
+  roll.textContent = 'Rolar';
+  roll.disabled = !button.id;
+  roll.addEventListener('click', async () => {
+    if (!selectedCharacterId || !row.dataset.buttonId) return notify('Salve a ficha antes de rolar.', true);
+    try {
+      const response = await emitAck('personagem:rolar', { characterId: selectedCharacterId, buttonId: row.dataset.buttonId });
+      showDicePopup({ label: name.value || 'Rolagem', groups: response.grupos, total: response.total });
+    } catch (error) { notify(error.message, true); }
+  });
+  const remove = document.createElement('button');
+  remove.type = 'button';
+  remove.className = 'quiet-button';
+  remove.textContent = '×';
+  remove.setAttribute('aria-label', 'Remover botão de dados');
+  remove.addEventListener('click', () => row.remove());
+  for (const element of [name, formula, remove]) element.disabled = !editable;
+  row.append(name, formula, roll, remove);
+  return row;
+}
+
+function collectInventory() {
+  return [...byId('character-inventory').children].map((card) => {
+    const value = (selector) => card.querySelector(selector)?.value ?? '';
+    const type = value('.inventory-type');
+    const properties = value('.inventory-properties').split('\n').map((line) => line.trim()).filter(Boolean)
+      .map((line) => {
+        const index = line.indexOf('=');
+        return index < 0
+          ? { key: line, value: '' }
+          : { key: line.slice(0, index).trim(), value: line.slice(index + 1).trim() };
+      });
+    return {
+      ...(card.dataset.itemId ? { id: card.dataset.itemId } : {}),
+      ...(card.dataset.image ? { image: card.dataset.image } : {}),
+      ...(card.dataset.handoutId ? { handoutId: card.dataset.handoutId } : {}),
+      type,
+      name: value('.inventory-name'),
+      quantity: Number(value('.inventory-quantity')),
+      description: value('.inventory-description'),
+      extra: value('.inventory-extra'),
+      attack: value('.inventory-attack'),
+      damage: value('.inventory-damage'),
+      damageType: value('.inventory-damage-type'),
+      range: value('.inventory-range'),
+      crit: value('.inventory-crit'),
+      properties,
+    };
+  });
+}
+
+function collectCharacterDiceButtons() {
+  return [...byId('character-dice-buttons').children].map((row) => {
+    const [name, formula] = row.querySelectorAll('input');
+    return {
+      ...(row.dataset.buttonId ? { id: row.dataset.buttonId } : {}),
+      name: name.value,
+      formula: formula.value,
+    };
+  });
+}
+
+function collectCharacterFields() {
+  return [...byId('character-fields').children].map((row) => {
+    const [key, label, type, value] = row.querySelectorAll('input, select, textarea');
+    return {
+      ...(row.dataset.fieldId ? { id: row.dataset.fieldId } : {}),
+      key: key.value,
+      label: label.value,
+      type: type.value,
+      value: type.value === 'number' ? Number(value.value) : value.value,
+    };
+  });
+}
+
+function showCharacterTab(tab) {
+  characterTab = tab;
+  for (const button of document.querySelectorAll('.character-tab')) {
+    const active = button.dataset.characterTab === tab;
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-selected', String(active));
+  }
+  for (const [name, id] of [['sheet', 'character-pane-sheet'], ['inventory', 'character-pane-inventory'], ['dice', 'character-pane-dice'], ['token', 'character-pane-token']]) {
+    byId(id).hidden = name !== tab;
+  }
+}
+
+function renderCharacterEditor() {
+  const editor = byId('character-editor');
+  const character = selectedCharacter();
+  if (!character) {
+    editor.hidden = true;
+    return;
+  }
+  editor.hidden = false;
+  const master = isMasterView();
+  const owner = character.ownerId === roomState.meuMemberId;
+  const editable = master || (owner && roomState.characterConfig?.allowOwnerEdit === true);
+  byId('character-editor-title').textContent = character.name;
+  byId('character-name').value = character.name;
+  byId('character-name').disabled = !editable;
+  byId('character-visibility').value = character.visibility;
+  byId('character-visibility').disabled = !master;
+  const ownerSelect = byId('character-owner');
+  ownerSelect.replaceChildren(new Option('Sem dono', ''));
+  for (const member of roomState.members) {
+    ownerSelect.append(new Option(member.role === 'mestre' ? `${member.name} (Mestre)` : member.name, member.memberId));
+  }
+  ownerSelect.value = character.ownerId || '';
+  ownerSelect.disabled = !master;
+  const container = byId('character-fields');
+  container.replaceChildren();
+  for (const field of character.fields) container.append(characterFieldRow(field, editable));
+  byId('character-add-field').disabled = !editable;
+  const inventory = byId('character-inventory');
+  inventory.replaceChildren();
+  for (const item of character.inventory || []) inventory.append(inventoryRow(item, editable));
+  byId('character-add-item').disabled = !editable;
+  const dice = byId('character-dice-buttons');
+  dice.replaceChildren();
+  for (const button of character.diceButtons || []) dice.append(characterDieRow(button, editable));
+  byId('character-add-die').disabled = !editable;
+  showCharacterTab(characterTab);
+  byId('character-save').disabled = !editable;
+  byId('character-remove').disabled = !(master || owner);
+  const linked = character.tokenId ? (roomState.tokens || []).find((token) => token.id === character.tokenId) : null;
+  byId('character-token-color').value = character.tokenConfig?.color || '#d7a95b';
+  byId('character-token-size').value = String(character.tokenConfig?.size ?? 1);
+  byId('character-token-render').value = character.tokenConfig?.renderMode || 'circle';
+  for (const id of ['character-token-color', 'character-token-size', 'character-token-render', 'character-token-image']) {
+    byId(id).disabled = !editable;
+  }
+  byId('character-token-place').disabled = !editable;
+  byId('character-token-sync').disabled = !editable || !linked;
+  byId('character-token-remove').disabled = !editable || !linked;
+  byId('character-token-status').textContent = linked
+    ? `No mapa como token “${linked.name}”.`
+    : 'Fora do mapa. Imagem e propriedades ficam salvas no personagem.';
+  byId('character-editor-note').textContent = editable
+    ? 'As alterações são validadas pelo servidor.'
+    : owner ? 'O Mestre desativou a edição da ficha pelos jogadores.' : 'Você só pode visualizar esta ficha.';
+}
+
+function renderCharacters() {
+  if (!roomState) return;
+  const master = isMasterView();
+  const characters = roomState.characters || [];
+  if (selectedCharacterId && !characters.some((character) => character.id === selectedCharacterId)) selectedCharacterId = null;
+  const list = byId('character-list');
+  list.replaceChildren();
+  byId('character-count').textContent = characters.length;
+  const canCreate = master || roomState.characterConfig?.allowPlayerCreate === true;
+  byId('character-add').hidden = !canCreate;
+  byId('character-add').disabled = !canCreate;
+  for (const element of document.querySelectorAll('.master-only')) element.hidden = !master;
+  byId('character-allow-create').checked = roomState.characterConfig?.allowPlayerCreate === true;
+  byId('character-allow-edit').checked = roomState.characterConfig?.allowOwnerEdit === true;
+  if (!characters.length) {
+    const empty = document.createElement('p');
+    empty.className = 'character-empty';
+    empty.textContent = master ? 'Nenhum personagem na campanha.' : 'Nenhum personagem visível para você.';
+    list.append(empty);
+  }
+  for (const character of characters) {
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.className = `character-item${character.id === selectedCharacterId ? ' selected' : ''}`;
+    const name = document.createElement('span');
+    name.textContent = character.name;
+    const badge = document.createElement('span');
+    badge.className = 'character-badge';
+    badge.textContent = CHARACTER_VISIBILITY_LABELS[character.visibility] || '?';
+    const owner = document.createElement('span');
+    owner.className = 'character-owner';
+    owner.textContent = character.ownerName || 'Sem dono';
+    item.append(name, badge, owner);
+    item.addEventListener('click', () => {
+      selectedCharacterId = character.id;
+      renderCharacters();
+    });
+    list.append(item);
+  }
+  renderCharacterEditor();
+}
+
+byId('character-add').addEventListener('click', async () => {
+  try {
+    const result = await emitAck('personagem:criar', { name: 'Novo personagem' });
+    selectedCharacterId = result.characterId;
+    renderCharacters();
+  } catch (error) { notify(error.message, true); }
+});
+byId('character-close').addEventListener('click', () => {
+  selectedCharacterId = null;
+  renderCharacters();
+});
+byId('character-add-field').addEventListener('click', () => {
+  byId('character-fields').append(characterFieldRow({ key: '', label: '', type: 'text', value: '' }, true));
+});
+for (const button of document.querySelectorAll('.character-tab')) {
+  button.addEventListener('click', () => showCharacterTab(button.dataset.characterTab));
+}
+byId('character-add-item').addEventListener('click', () => {
+  byId('character-inventory').append(inventoryRow({ name: '', quantity: 1, description: '', extra: '' }, true));
+});
+byId('character-add-die').addEventListener('click', () => {
+  byId('character-dice-buttons').append(characterDieRow({ name: '', formula: '1d20' }, true));
+});
+byId('character-save').addEventListener('click', async () => {
+  const character = selectedCharacter();
+  if (!character) return;
+  const visibility = byId('character-visibility').value;
+  const ownerValue = byId('character-owner').value;
+  try {
+    await emitAck('personagem:atualizar', {
+      characterId: character.id,
+      name: byId('character-name').value,
+      fields: collectCharacterFields(),
+      inventory: collectInventory(),
+      diceButtons: collectCharacterDiceButtons(),
+      tokenConfig: {
+        color: byId('character-token-color').value,
+        size: Number(byId('character-token-size').value),
+        renderMode: byId('character-token-render').value,
+      },
+    });
+    if (isMasterView()) {
+      if (visibility !== character.visibility) {
+        await emitAck('personagem:atualizar', { characterId: character.id, visibility });
+      }
+      if ((character.ownerId || '') !== ownerValue) {
+        await emitAck('personagem:atribuir', { characterId: character.id, memberId: ownerValue || null });
+      }
+    }
+    if (character.tokenId) {
+      await emitAck('personagem:token', { characterId: character.id, action: 'sync' })
+        .catch((error) => notify(error.message, true));
+    }
+    notify('Ficha salva e sincronizada.');
+  } catch (error) { notify(error.message, true); }
+});
+byId('character-remove').addEventListener('click', async () => {
+  const character = selectedCharacter();
+  if (!character) return;
+  if (!window.confirm(`Excluir o personagem ${character.name}?`)) return;
+  try {
+    await emitAck('personagem:remover', { characterId: character.id });
+    selectedCharacterId = null;
+  } catch (error) { notify(error.message, true); }
+});
+for (const [id, key] of [['character-allow-create', 'allowPlayerCreate'], ['character-allow-edit', 'allowOwnerEdit']]) {
+  byId(id).addEventListener('change', async (event) => {
+    try { await emitAck('personagem:config', { [key]: event.target.checked }); }
+    catch (error) { event.target.checked = !event.target.checked; notify(error.message, true); }
+  });
+}
+byId('open-characters').addEventListener('click', () => {
+  byId('characters-panel').hidden = false;
+  renderCharacters();
+});
+byId('characters-close').addEventListener('click', () => { byId('characters-panel').hidden = true; });
+byId('character-token-image').addEventListener('change', (event) => {
+  const file = event.target.files?.[0];
+  event.target.value = '';
+  if (!file || !selectedCharacterId) return;
+  if (file.size > 20 * 1024 * 1024) return notify('A imagem do personagem deve ter no máximo 20 MB.', true);
+  if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) return notify('Use uma imagem PNG, JPEG ou WebP.', true);
+  const characterId = selectedCharacterId;
+  const reader = new FileReader();
+  reader.onerror = () => notify('Não foi possível ler a imagem.', true);
+  reader.onload = async () => {
+    try {
+      await emitAck('personagem:atualizar', { characterId, image: reader.result });
+      const character = (roomState?.characters || []).find((item) => item.id === characterId);
+      if (character?.tokenId) await emitAck('personagem:token', { characterId, action: 'sync' });
+      notify('Imagem do personagem atualizada.');
+    } catch (error) { notify(error.message, true); }
+  };
+  reader.readAsDataURL(file);
+});
+async function saveCharacterTokenConfig(characterId) {
+  return emitAck('personagem:atualizar', {
+    characterId,
+    tokenConfig: {
+      color: byId('character-token-color').value,
+      size: Number(byId('character-token-size').value),
+      renderMode: byId('character-token-render').value,
+    },
+  });
+}
+
+byId('character-token-place').addEventListener('click', async () => {
+  const character = selectedCharacter();
+  if (!character) return;
+  const { width, height, cell } = boardSize();
+  const center = boardCamera.screenToWorld({ x: width / 2, y: height / 2 }, camera);
+  const point = boardCamera.cellPoint(
+    { x: center.x / cell - 0.5, y: center.y / cell - 0.5 },
+    roomState.snapToGrid !== false,
+    Number(byId('character-token-size').value) || 1,
+  );
+  try {
+    await saveCharacterTokenConfig(character.id);
+    await emitAck('personagem:token', { characterId: character.id, action: 'place', x: point.x, y: point.y });
+    notify('Token do personagem colocado no mapa.');
+  } catch (error) { notify(error.message, true); }
+});
+byId('character-token-sync').addEventListener('click', async () => {
+  const character = selectedCharacter();
+  if (!character) return;
+  try {
+    await saveCharacterTokenConfig(character.id);
+    await emitAck('personagem:token', { characterId: character.id, action: 'sync' });
+    notify('Token atualizado a partir do personagem.');
+  } catch (error) { notify(error.message, true); }
+});
+byId('character-token-remove').addEventListener('click', async () => {
+  const character = selectedCharacter();
+  if (!character) return;
+  try {
+    await emitAck('personagem:token', { characterId: character.id, action: 'remove' });
+    notify('Token removido do mapa; o personagem continua salvo.');
+  } catch (error) { notify(error.message, true); }
+});
+
+function selectedHandout() {
+  return (roomState?.handouts || []).find((handout) => handout.id === selectedHandoutId) || null;
+}
+
+const handoutImageCache = new Map();
+function getHandoutImage(src) {
+  if (!src) return null;
+  let cached = handoutImageCache.get(src);
+  if (!cached) {
+    const image = new Image();
+    cached = { image };
+    handoutImageCache.set(src, cached);
+    image.onload = queueDraw;
+    image.src = src;
+  }
+  return cached.image.complete && cached.image.naturalWidth ? cached.image : null;
+}
+
+function handoutAsset(id) {
+  return (roomState?.handoutAssets || []).find((asset) => asset.id === id) || null;
+}
+
+function openHandoutViewer(handout) {
+  if (!handout) return;
+  byId('handout-viewer-title').textContent = handout.name || 'Handout';
+  byId('handout-viewer-description').textContent = handout.note || '';
+  const image = byId('handout-viewer-image');
+  if (handout.image) {
+    image.src = handout.image;
+    image.hidden = false;
+  } else {
+    image.removeAttribute('src');
+    image.hidden = true;
+  }
+  byId('handout-viewer-text').textContent = '';
+  byId('handout-viewer').hidden = false;
+}
+
+function renderHandoutBanner() {
+  const presented = roomState?.presentedHandout;
+  const banner = byId('handout-table-banner');
+  if (!presented) {
+    banner.hidden = true;
+    return;
+  }
+  banner.hidden = false;
+  byId('handout-table-title').textContent = `Na mesa: ${presented.name}`;
+  byId('handout-table-open').onclick = () => openHandoutViewer(presented);
+}
+
+function renderHandoutEditor() {
+  const editor = byId('handout-editor');
+  const handout = selectedHandout();
+  if (!isMasterView() || !handout) {
+    editor.hidden = true;
+    return;
+  }
+  editor.hidden = false;
+  byId('handout-editor-title').textContent = handout.name;
+  byId('handout-name').value = handout.name;
+  byId('handout-note').value = handout.note || '';
+  byId('handout-note-status').textContent = handout.image
+    ? 'Imagem carregada. Duplo clique na miniatura apresenta na mesa.'
+    : 'Sem imagem: envie um PNG para usar no mapa.';
+}
+
+function renderHandouts() {
+  if (!roomState) return;
+  const master = isMasterView();
+  const handouts = roomState.handouts || [];
+  if (selectedHandoutId && !handouts.some((handout) => handout.id === selectedHandoutId)) selectedHandoutId = null;
+  byId('handout-count').textContent = master ? handouts.length : (roomState.handoutInstances || []).length;
+  byId('handout-add').hidden = !master;
+  const list = byId('handout-list');
+  list.className = master ? 'handout-library' : 'character-list';
+  list.replaceChildren();
+  if (master) {
+    if (!handouts.length) {
+      const empty = document.createElement('p');
+      empty.className = 'character-empty';
+      empty.textContent = 'Nenhum handout na biblioteca.';
+      list.append(empty);
+    }
+    for (const handout of handouts) {
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = `handout-thumb${handout.id === selectedHandoutId ? ' selected' : ''}`;
+      if (handout.image) {
+        const img = document.createElement('img');
+        img.src = handout.image;
+        img.alt = '';
+        item.append(img);
+      }
+      const name = document.createElement('span');
+      name.textContent = handout.name;
+      item.append(name);
+      item.addEventListener('click', () => {
+        selectedHandoutId = handout.id;
+        renderHandouts();
+      });
+      item.addEventListener('dblclick', () => {
+        emitAck('handout:apresentar', { handoutId: handout.id, present: true })
+          .catch((error) => notify(error.message, true));
+      });
+      list.append(item);
+    }
+  } else {
+    const instances = roomState.handoutInstances || [];
+    if (!instances.length) {
+      const empty = document.createElement('p');
+      empty.className = 'character-empty';
+      empty.textContent = 'Nenhum handout no mapa.';
+      list.append(empty);
+    }
+    for (const instance of instances) {
+      const asset = handoutAsset(instance.handoutId);
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'character-item';
+      const name = document.createElement('span');
+      name.textContent = asset?.name || 'Handout';
+      item.append(name);
+      item.addEventListener('click', () => openHandoutViewer(asset));
+      list.append(item);
+    }
+  }
+  byId('handout-player-note').hidden = master;
+  renderHandoutEditor();
+  renderHandoutBanner();
+}
+
+function handoutInstanceAt(point) {
+  const instances = roomState?.handoutInstances || [];
+  for (let index = instances.length - 1; index >= 0; index -= 1) {
+    const instance = instances[index];
+    if (point.x >= instance.x && point.x <= instance.x + instance.width
+      && point.y >= instance.y && point.y <= instance.y + instance.height) return instance;
+  }
+  return null;
+}
+
+function drawHandoutInstances(context, cell) {
+  if (!roomState) return;
+  const master = isMasterView();
+  for (const instance of roomState.handoutInstances || []) {
+    const geometry = handoutDrag?.instanceId === instance.id ? handoutDrag : instance;
+    const asset = handoutAsset(instance.handoutId);
+    const image = getHandoutImage(asset?.image);
+    const x = geometry.x * cell;
+    const y = geometry.y * cell;
+    const width = geometry.width * cell;
+    const height = geometry.height * cell;
+    context.save();
+    context.fillStyle = 'rgba(255, 244, 212, .08)';
+    context.fillRect(x, y, width, height);
+    if (image) context.drawImage(image, x, y, width, height);
+    context.lineWidth = (instance.id === selectedHandoutInstanceId ? 2 : 1) / camera.zoom;
+    context.strokeStyle = instance.id === selectedHandoutInstanceId
+      ? '#fff4d4' : master ? 'rgba(215, 169, 91, .85)' : 'rgba(215, 169, 91, .45)';
+    context.strokeRect(x, y, width, height);
+    if (master && instance.id === selectedHandoutInstanceId) {
+      const handle = 6 / camera.zoom;
+      context.fillStyle = '#fff4d4';
+      context.fillRect(x + width - handle / 2, y + height - handle / 2, handle, handle);
+    }
+    context.restore();
+  }
+}
+
+function showHandoutActions(instance, point) {
+  const asset = handoutAsset(instance.handoutId);
+  if (!asset) return;
+  pendingHandoutId = instance.handoutId;
+  byId('handout-actions-title').textContent = asset.name || 'Handout';
+  const menu = byId('handout-actions');
+  menu.dataset.openedAt = String(Date.now());
+  menu.hidden = false;
+  menu.style.left = `${Math.min(point.x + 8, Math.max(0, byId('board').clientWidth - 190))}px`;
+  menu.style.top = `${Math.min(point.y + 8, Math.max(0, byId('board').clientHeight - 120))}px`;
+}
+
+byId('open-handouts').addEventListener('click', () => {
+  byId('handouts-panel').hidden = false;
+  renderHandouts();
+});
+byId('handouts-close').addEventListener('click', () => { byId('handouts-panel').hidden = true; });
+byId('handout-add').addEventListener('click', async () => {
+  try {
+    const result = await emitAck('handout:criar', { name: 'Novo handout' });
+    selectedHandoutId = result.handoutId;
+    renderHandouts();
+  } catch (error) { notify(error.message, true); }
+});
+byId('handout-save').addEventListener('click', async () => {
+  const handout = selectedHandout();
+  if (!handout) return;
+  try {
+    await emitAck('handout:atualizar', {
+      handoutId: handout.id,
+      name: byId('handout-name').value,
+      note: byId('handout-note').value,
+    });
+    notify('Handout salvo.');
+  } catch (error) { notify(error.message, true); }
+});
+byId('handout-image').addEventListener('change', (event) => {
+  const file = event.target.files?.[0];
+  event.target.value = '';
+  if (!file || !selectedHandoutId) return;
+  if (file.size > 20 * 1024 * 1024) return notify('A imagem do handout deve ter no máximo 20 MB.', true);
+  if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) return notify('Use uma imagem PNG, JPEG ou WebP.', true);
+  const handoutId = selectedHandoutId;
+  const reader = new FileReader();
+  reader.onload = async () => {
+    try { await emitAck('handout:atualizar', { handoutId, image: reader.result }); }
+    catch (error) { notify(error.message, true); }
+  };
+  reader.readAsDataURL(file);
+});
+byId('handout-place').addEventListener('click', async () => {
+  const handout = selectedHandout();
+  if (!handout) return;
+  const { width, height, cell } = boardSize();
+  const center = boardCamera.screenToWorld({ x: width / 2, y: height / 2 }, camera);
+  const image = getHandoutImage(handout.image);
+  const aspect = image ? image.naturalWidth / image.naturalHeight : 1;
+  const size = 8;
+  try {
+    await emitAck('handout:instancia:criar', {
+      handoutId: handout.id,
+      x: Math.max(0, center.x / cell - size / 2),
+      y: Math.max(0, center.y / cell - size / 2),
+      width: size,
+      height: Math.max(1, Math.min(50, size / aspect)),
+    });
+    notify('Handout colocado no mapa.');
+  } catch (error) { notify(error.message, true); }
+});
+byId('handout-remove').addEventListener('click', async () => {
+  const handout = selectedHandout();
+  if (!handout) return;
+  if (!window.confirm(`Excluir o handout ${handout.name}? As instâncias no mapa também serão removidas.`)) return;
+  try {
+    await emitAck('handout:remover', { handoutId: handout.id });
+    selectedHandoutId = null;
+  } catch (error) { notify(error.message, true); }
+});
+byId('handout-editor-close').addEventListener('click', () => {
+  selectedHandoutId = null;
+  renderHandouts();
+});
+byId('handout-viewer-close').addEventListener('click', () => { byId('handout-viewer').hidden = true; });
+byId('handout-actions-open').addEventListener('click', () => {
+  const asset = handoutAsset(pendingHandoutId);
+  if (asset) openHandoutViewer(asset);
+  byId('handout-actions').hidden = true;
+});
+byId('handout-actions-store').addEventListener('click', async () => {
+  if (!selectedCharacterId) return notify('Abra seu personagem na área Morgan antes de guardar o handout.', true);
+  try {
+    await emitAck('handout:guardar', { handoutId: pendingHandoutId, characterId: selectedCharacterId });
+    notify('Handout guardado no inventário do personagem.');
+    byId('handout-actions').hidden = true;
+  } catch (error) { notify(error.message, true); }
+});
+byId('handout-actions-share').addEventListener('click', async () => {
+  try {
+    await emitAck('handout:apresentar', { handoutId: pendingHandoutId, present: true });
+    notify('Handout apresentado para a mesa.');
+    byId('handout-actions').hidden = true;
+  } catch (error) { notify(error.message, true); }
+});
+document.addEventListener('pointerdown', (event) => {
+  const menu = byId('handout-actions');
+  if (menu.hidden || menu.contains(event.target)) return;
+  if (Date.now() - Number(menu.dataset.openedAt || 0) < 250) return;
+  menu.hidden = true;
+});
+
 function renderChat() {
   if (!roomState) return;
   const log = byId('chat-log');
@@ -423,7 +1292,10 @@ function renderChat() {
       body.className = `chat-text${message.tipo === 'dado' ? ' dice-result' : ''}`;
       if (message.tipo === 'dado') {
         const modifier = message.modificador ? ` ${message.modificador > 0 ? '+' : '−'} ${Math.abs(message.modificador)}` : '';
-        body.textContent = `🎲 ${message.buttonName ? `${message.buttonName} · ` : ''}${message.expressao}: [${message.rolagens.join(', ')}]${modifier} = ${message.total}`;
+        const groups = Array.isArray(message.grupos) && message.grupos.length
+          ? message.grupos.map((group) => `${group.count}d${group.sides} [${group.rolls.join(', ')}]`).join(' + ')
+          : `[${message.rolagens.join(', ')}]`;
+        body.textContent = `🎲 ${message.buttonName ? `${message.buttonName} · ` : ''}${message.expressao}: ${groups}${modifier} = ${message.total}`;
       } else if (message.tipo === 'dado-manual') {
         const resultStatus = message.status === 'confirmado' ? `Confirmado pelo Mestre ${message.avaliadoPor}.`
           : message.status === 'rejeitado' ? `Rejeitado pelo Mestre ${message.avaliadoPor}.` : 'Aguardando confirmação do Mestre.';
@@ -507,7 +1379,10 @@ function renderDicePanel() {
       roll.className = 'quiet-button dice-action-button';
       roll.textContent = 'Rolar';
       roll.addEventListener('click', async () => {
-        try { await emitAck('dados:botao:rolar', { buttonId: diceButton.id }); }
+        try {
+          const response = await emitAck('dados:botao:rolar', { buttonId: diceButton.id });
+          showDicePopup({ label: diceButton.name, groups: response.grupos, total: response.total });
+        }
         catch (error) { notify(error.message, true); }
       });
       item.append(roll);
@@ -656,6 +1531,7 @@ function drawBoard() {
 
   drawMist(context, worldSize, light);
   drawWalls(context, cell);
+  drawHandoutInstances(context, cell);
   const isMaster = isMasterView();
 
   for (const token of roomState?.tokens || []) {
@@ -1721,7 +2597,7 @@ function updateTokenDrag(point) {
   const now = performance.now();
   if (interaction.moved && now - lastMoveSentAt >= 70) {
     lastMoveSentAt = now;
-    socket.emit('token:mover', { ...dragPosition, intentX: desired.x, intentY: desired.y }, () => {});
+    socket.emit('token:mover', { tokenId: interaction.tokenId, x: desired.x, y: desired.y }, () => {});
   }
   queueDraw();
 }
@@ -1731,8 +2607,8 @@ async function finishTokenDrag(cancelled = false) {
   if (!active || active.type !== 'token') return;
   interaction = null;
   byId('board').style.cursor = '';
-  const move = active.moved && !cancelled
-    ? { ...dragPosition, ...(active.intent ? { intentX: active.intent.x, intentY: active.intent.y } : {}) }
+  const move = active.moved && !cancelled && active.intent
+    ? { tokenId: active.tokenId, x: active.intent.x, y: active.intent.y }
     : null;
   dragPosition = null;
   if (move) {
@@ -1807,6 +2683,34 @@ byId('board').addEventListener('pointerdown', (event) => {
     return;
   }
   if (event.pointerType === 'touch') touchStart = { x: point.x, y: point.y, at: Date.now(), pointerId: event.pointerId };
+  if (!hit && event.button === 0) {
+    const cell = toCellPoint(pointerWorld(point));
+    const instance = handoutInstanceAt(cell);
+    if (instance) {
+      if (isMaster) {
+        selectedHandoutInstanceId = instance.id;
+        const corner = { x: instance.x + instance.width, y: instance.y + instance.height };
+        const resizing = Math.hypot(cell.x - corner.x, cell.y - corner.y) <= 0.6;
+        handoutDrag = {
+          instanceId: instance.id,
+          mode: resizing ? 'resize' : 'move',
+          startX: cell.x,
+          startY: cell.y,
+          x: instance.x,
+          y: instance.y,
+          width: instance.width,
+          height: instance.height,
+          aspect: instance.width / instance.height,
+        };
+        interaction = { type: 'handout', pointerId: event.pointerId };
+        queueDraw();
+      } else {
+        showHandoutActions(instance, point);
+      }
+      event.preventDefault();
+      return;
+    }
+  }
   if (event.pointerType !== 'touch' && forcedPan) {
     interaction = { type: 'pan', pointerId: event.pointerId, lastPoint: point };
     byId('board').style.cursor = 'grabbing';
@@ -1860,6 +2764,25 @@ byId('board').addEventListener('pointermove', (event) => {
       wallHandleDrag.current = toCellPoint(pointerWorld(point));
       queueDraw();
     }
+    return;
+  }
+  if (interaction.type === 'handout') {
+    if (!handoutDrag) return;
+    const cell = toCellPoint(pointerWorld(point));
+    const dx = cell.x - handoutDrag.startX;
+    const dy = cell.y - handoutDrag.startY;
+    if (handoutDrag.mode === 'move') {
+      handoutDrag.x = Math.max(0, Math.min(201 - handoutDrag.width, handoutDrag.x + dx));
+      handoutDrag.y = Math.max(0, Math.min(201 - handoutDrag.height, handoutDrag.y + dy));
+    } else {
+      const width = Math.max(1, Math.min(50, handoutDrag.width + dx));
+      const height = Math.max(1, Math.min(50, width / (handoutDrag.aspect || 1)));
+      handoutDrag.width = Math.round(width * 100) / 100;
+      handoutDrag.height = Math.round(height * 100) / 100;
+    }
+    handoutDrag.startX = cell.x;
+    handoutDrag.startY = cell.y;
+    queueDraw();
     return;
   }
   if (interaction.type === 'token') return updateTokenDrag(point);
@@ -1923,6 +2846,16 @@ function endPointer(event, cancelled = false) {
         ? { x1: drag.current.x, y1: drag.current.y }
         : { x2: drag.current.x, y2: drag.current.y };
       emitAck('paredes:atualizar', { id: drag.id, ...geometry }).catch((error) => notify(error.message, true));
+    }
+    queueDraw();
+  } else if (interaction.type === 'handout') {
+    const drag = handoutDrag;
+    handoutDrag = null;
+    interaction = null;
+    if (drag && !cancelled) {
+      emitAck('handout:instancia:atualizar', {
+        instanceId: drag.instanceId, x: drag.x, y: drag.y, width: drag.width, height: drag.height,
+      }).catch((error) => notify(error.message, true));
     }
     queueDraw();
   } else {
@@ -2144,6 +3077,22 @@ window.addEventListener('keydown', (event) => {
   if (!action) return;
   if (action === 'escape') {
     event.preventDefault();
+    if (!byId('handout-actions').hidden) {
+      byId('handout-actions').hidden = true;
+      return;
+    }
+    if (!byId('handout-viewer').hidden) {
+      byId('handout-viewer').hidden = true;
+      return;
+    }
+    if (!byId('handouts-panel').hidden) {
+      byId('handouts-panel').hidden = true;
+      return;
+    }
+    if (!byId('characters-panel').hidden) {
+      byId('characters-panel').hidden = true;
+      return;
+    }
     polylineAnchor = null;
     selectedWallId = null;
     selectedTokenId = null;
@@ -2469,7 +3418,7 @@ byId('token-image-file').addEventListener('change', (event) => {
   const file = event.target.files?.[0];
   event.target.value = '';
   if (!file || !selectedTokenId) return;
-  if (file.size > 1024 * 1024) return notify('A imagem do token deve ter no máximo 1 MB.', true);
+  if (file.size > 20 * 1024 * 1024) return notify('A imagem do token deve ter no máximo 20 MB.', true);
   if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) return notify('Use uma imagem PNG, JPEG ou WebP.', true);
   const reader = new FileReader();
   reader.onerror = () => notify('Não foi possível ler a imagem do token.', true);
@@ -2564,11 +3513,15 @@ byId('remove-token').addEventListener('click', async () => {  if (!selectedToken
 });
 
 byId('background-button').addEventListener('click', () => byId('background-file').click());
+byId('remove-background').addEventListener('click', async () => {
+  try { await emitAck('fundo:remover', {}); notify('Fundo removido da mesa.'); }
+  catch (error) { notify(error.message, true); }
+});
 byId('background-file').addEventListener('change', async (event) => {
   const file = event.target.files?.[0];
   event.target.value = '';
   if (!file) return;
-  if (file.size > 5 * 1024 * 1024) return notify('A imagem deve ter no máximo 5 MB.', true);
+  if (file.size > 20 * 1024 * 1024) return notify('A imagem deve ter no máximo 20 MB.', true);
   if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) return notify('Use uma imagem PNG, JPEG ou WebP.', true);
   const reader = new FileReader();
   reader.onerror = () => notify('Não foi possível ler o arquivo.', true);
@@ -2585,7 +3538,8 @@ byId('chat-form').addEventListener('submit', async (event) => {
   const input = byId('chat-input');
   const message = input.value;
   try {
-    await emitAck('chat', { message });
+    const response = await emitAck('chat', { message });
+    if (/^\/r(?:\s|$)/iu.test(message)) showDicePopup({ label: 'Rolagem', groups: response.grupos, total: response.total });
     input.value = '';
     input.focus();
   } catch (error) { notify(error.message, true); }

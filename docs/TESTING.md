@@ -1,5 +1,67 @@
 # Testes
 
+## Rodada Morgan — Etapa 2: inventário, dados de ficha e handouts — 2026-12-12
+
+- Automatizado: `node --test` → **136 testes, 136 aprovados**.
+- `node --check` em todos os arquivos JavaScript: sem falhas.
+- Novos testes: notas de texto longo, inventário e botões de dados (validação, limites, ids únicos, fórmula segura), rolagem de botão da ficha pelo sistema de dados existente, permissão de rolagem, handouts (criação pelo Mestre, privacidade até revelar, revelação, mesa, edição/exclusão, jogador sem permissão), movimento de token por jogador com personagem oculto protegido e round-trip ACM de inventário, botões e handouts.
+- Navegador Chromium integrado, sessão real de Mestre:
+  - Ficha abriu com abas Ficha/Inventário/Dados/Token; o campo de anotações é uma área multilinha.
+  - Item de inventário criado e salvo (nome, quantidade, descrição, extra).
+  - Botão de dados criado, salvo e rolado: mensagem no chat `🎲 Novo personagem · Percepção · 1d20+2: [2] + 2 = 4`.
+  - Handout criado, editado, revelado e colocado na mesa; o banner “Na mesa: Carta antiga” apareceu e o visualizador exibiu título e texto.
+  - Console sem erros.
+- Ainda não validado: celular físico, toque, rede externa, áudio e diálogos nativos ACM no Electron.
+
+## Rodada Morgan — reorganização da área e integração do token ao personagem — 2026-12-12
+
+- Automatizado: `node --test` → **131 testes, 131 aprovados**.
+- `node --check` em todos os arquivos JavaScript: sem falhas.
+- Novos testes: configuração do token do personagem e imagem, ciclo de vida personagem ↔ token (colocar, sincronizar, remover pelo token e recolocar sem duplicar personagem), permissão de outro jogador negada, e round-trip ACM com imagem, `tokenConfig` e associação `tokenId`.
+- Navegador Chromium integrado, sessão real de Mestre:
+  - Botão **Personagens** abriu o painel dedicado; criar personagem abriu o editor.
+  - Upload real de PNG, definição de cor/tamanho/exibição e **Colocar no mapa** criaram o token com imagem e propriedades.
+  - Salvar o nome/configuração sincronizou o token existente sem duplicar o personagem.
+  - **Tirar do mapa** removeu o token e manteve o personagem; **Colocar no mapa** criou um novo token para o mesmo personagem, com imagem e configuração preservadas.
+  - Console sem erros.
+- Ainda não validado: celular físico, toque, rede externa, áudio e diálogos nativos ACM do Electron.
+
+## Rodada Morgan — fundação dos personagens e fichas — 2026-12-12
+
+- Automatizado: `node --test` → **129 testes, 129 aprovados**.
+- `node --check` em todos os arquivos JavaScript: sem falhas.
+- Novos testes: validação de nome/visibilidade, fichas universais (texto, número, fórmula, ids/chaves únicos, limites), visibilidade por papel, criação por jogador com privacidade, atribuição e edição restritas ao Mestre, configuração de permissões, rejeição de ficha inválida sem alteração parcial, liberação do personagem ao sair e round-trip ACM de personagens/fichas/configuração com v1–v8 compatíveis.
+- Navegador Chromium integrado, três sessões reais (Mestre, Ana e Beto):
+  - Ana criou personagem, abriu a ficha, editou nome e PV e salvou.
+  - Os controles de visibilidade/dono/configuração ficaram ocultos para Ana e visíveis para o Mestre.
+  - Personagem privado não apareceu para Beto; ao mudar a visibilidade para público, apareceu ao vivo.
+  - O Mestre desmarcou “jogadores podem criar personagens” e o botão de criação sumiu na visão de Ana.
+  - Console sem erros.
+- Ainda não validado: celular físico, rede externa, áudio e diálogos nativos ACM no Electron.
+
+## Rodada de integridade de movimento e varredura contínua de portas — 2026-12-12
+
+- Automatizado: `node --test` → **120 testes, 120 aprovados**.
+- `node --check` em todos os arquivos JavaScript: sem falhas.
+- Novos testes de integração com sockets reais:
+  - Intenção manipulada (posição final igual à inicial + `intentX/Y` distante) não produz empurrão.
+  - Movimento que atravessa um token é resolvido pelo servidor e termina sem sobreposição.
+  - Coordenadas fora dos limites são rejeitadas.
+  - Empurrão bloqueado por parede e por porta fechada.
+  - Massa do autor e do alvo alterando o deslocamento.
+  - Três tokens em sequência permanecem sem sobreposição.
+  - Token sobreposto por ACM antigo consegue se separar.
+  - Dois jogadores movendo simultaneamente para a mesma célula não terminam sobrepostos.
+- Geometria da porta:
+  - Varredura contínua setor × quadrado, com teste do caso crítico: token pequeno entre duas amostras antigas (a amostragem anterior não detectava; a nova detecta).
+  - Casos de dobradiça inicial/final, ambas as direções, ângulo mínimo/máximo, porta parcialmente aberta, token perto da dobradiça/ponta, token grande.
+  - Integração: fechamento recusado com token no arco e permitido após retirá-lo, mantendo o estado da porta.
+- Chromium integrado, sessão de jogador:
+  - Arraste contra parede: o token parou no contato (x 101,9147 com parede em 103) sem popup.
+  - Arraste contra outro token: o alvo foi empurrado de `(106, 100)` para `(109,99, 99,76)` e não houve sobreposição.
+  - Observação: arrastes muito rápidos em sequência podem esbarrar no limite de 30 eventos/s; o servidor ignora os excedentes e reconcilia na próxima ação.
+- Não validado: celular físico, rede externa e áudio real.
+
 ## Rodada de fechamento de portas por duplo clique — 2026-12-12
 
 - Automatizado: `node --test` → **115 testes, 115 aprovados**; `node --check` sem falhas.
@@ -22,6 +84,18 @@
   - Impulso: ao arrastar um token contra outro, o atingido foi deslocado de `(103,06, 102,71)` para `(103,91, 102,08)`, sem sobreposição.
   - Console sem erros.
 - Ainda não validado no navegador: fechamento por duplo clique (mesmo handler, coberto pelo teste de servidor), porta bloqueada por token, jogador sem permissão, animação visual do impulso e toque em celular.
+
+## Rodada de dados multi-grupo, inventário tipado, handouts visuais e barra da mesa — 2026-12-12
+
+- Automatizado: `node --test` → **137 testes, 137 aprovados**.
+- `node --check` em todos os arquivos JavaScript: sem falhas.
+- Novos testes: parser com múltiplos grupos e modificadores negativos, limites e expressões inválidas; botões de arma e rolagem; inventário tipado; handout visual, instância no mapa, cópia no inventário e compartilhamento; ACM v12 com migração de handouts v11.
+- Navegador Chromium integrado (Mestre real):
+  - `/r 1d4+1d6+1d10` exibiu `1d4 [4] + 1d6 [4] + 1d10 [6] = 14`.
+  - Arma “Espada enferrujada” salva com ataque `1d20+3`/dano `1d8+2`; botão Atacar gerou `1d20 [12] + 3 = 15`.
+  - Handout com PNG criado na biblioteca, colocado no mapa e movido por arraste (99,56,97,39 → 100,67,98,22).
+  - Console sem erros.
+- Ainda não validado: celular físico, toque, rede externa, áudio e apresentação do handout para jogadores em duas sessões.
 
 ## Rodada de atalhos do editor e painel de ajuda — 2026-12-12
 

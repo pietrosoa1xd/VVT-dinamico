@@ -178,7 +178,22 @@ Pré-requisito: um jogador conectado com um token próprio.
 9. Confirme que `Ctrl+C`, `Ctrl+V`, `Delete`, `Ctrl+Z`, `Ctrl+Shift+Z`, `Ctrl+Y` e `Esc` funcionam inclusive com um slider ou seletor focado, mas não enquanto digita em campos de texto.
 10. Clique no botão `?` para abrir o painel de atalhos; feche pelo botão, clicando fora ou com `Esc`.
 
-## 5. Áudio real (dois dispositivos)
+## 5. Personagens (Morgan)
+
+1. Abra **Personagens** no topo da mesa: o painel dedicado deve aparecer.
+2. Como jogador, clique **Criar personagem**: a ficha deve abrir com campos padrão.
+3. Edite o nome e um campo (ex.: PV), clique **Salvar ficha** e recarregue: os valores devem persistir.
+4. Abra a aba **Inventário**, adicione um item (nome, quantidade, descrição, extra), salve e recarregue.
+5. Abra a aba **Dados**, crie um botão (nome + fórmula como `1d20+2`), salve e clique **Rolar**: o resultado deve aparecer no chat.
+6. Abra **Handouts**, crie um material com título/texto, revele e use **Mostrar na mesa**: o banner e o visualizador devem aparecer. Em outra sessão de jogador, confirme que o handout oculto não aparece e o revelado aparece.
+7. Como jogador, confirme que visibilidade, dono e permissões não aparecem para você.
+8. Em outra sessão de jogador, confirme que uma ficha privada não aparece; como Mestre, mude a visibilidade para público e ela deve aparecer ao vivo.
+9. Como Mestre, atribua o personagem a outro jogador: o antigo dono perde a edição.
+10. Como Mestre, desmarque “Jogadores podem criar personagens” e “editar a própria ficha” e confirme que os botões somem para os jogadores.
+11. Saia da sala: o personagem deve ficar sem dono e poder ser reatribuído.
+12. Salve um ACM, altere as fichas/handouts e carregue: personagens, campos, inventário, botões, imagem, token, handouts e permissões devem voltar.
+
+## 6. Áudio real (dois dispositivos)
 
 1. Ambos entram pelo endereço HTTPS (ou localhost/Electron). HTTP por IP de LAN não permite microfone em vários navegadores.
 2. Clique **Entrar na voz** e autorize o microfone nos dois.
@@ -194,16 +209,16 @@ Pré-requisito: um jogador conectado com um token próprio.
    - defina `VTT_TURN_URL`, `VTT_TURN_USERNAME` e `VTT_TURN_CREDENTIAL` antes de iniciar o servidor (ex.: coturn gratuito na sua rede);
    - reinicie o app e repita.
 
-## 6. Salvar e carregar ACM
+## 7. Salvar e carregar ACM
 
 1. Monte uma mesa com fundo, tokens, Fog/Neblina, pelo menos uma lanterna com FOV diferente do padrão, paredes e portas.
 2. **Salvar Mesa** → escolha o arquivo.
 3. Altere/pinte a mesa.
 4. **Carregar Mesa** → escolha o arquivo salvo.
 5. Confirme fundo, tokens, posições, Fog, Neblina, raio/ângulo da lanterna, iluminação ambiente, paredes, portas (estado) e botões de dados.
-6. Carregue um ACM antigo v1–v6, se tiver: deve abrir com defaults seguros (v2/v3 convertem a máscara antiga; lanterna em raio 3 / ângulo 360; ambiente em Dia; sem paredes).
+6. Carregue um ACM antigo v1–v11, se tiver: deve abrir com defaults seguros (v2/v3 convertem a máscara antiga; lanterna em raio 3 / ângulo 360; ambiente em Dia; sem paredes; sem personagens).
 
-## 7. Checklist final
+## 8. Checklist final
 
 - [ ] LAN PC → celular
 - [ ] Rede externa HTTPS
@@ -221,6 +236,11 @@ Pré-requisito: um jogador conectado com um token próprio.
 - [ ] Lanterna não atravessa Fog
 - [ ] Lanterna individual por jogador
 - [ ] Rotação por scroll sem quebrar o zoom
+- [ ] Personagem criado/editado pelo jogador
+- [ ] Token do personagem colocado, sincronizado e removido sem duplicar
+- [ ] Ficha privada não aparece para outro jogador
+- [ ] Mestre atribui personagem e configura permissões
+- [ ] Personagens persistem no ACM
 - [ ] Áudio bidirecional
 - [ ] Paredes desenhadas, editadas e excluídas
 - [ ] Parede bloqueia token pequeno e grande
@@ -236,7 +256,7 @@ Pré-requisito: um jogador conectado com um token próprio.
 - [ ] Token de corpo inteiro sem corte e com proporção
 - [ ] ACM salvar/carregar
 
-## 8. Modelo de registro
+## 9. Modelo de registro
 
 ```text
 Data:

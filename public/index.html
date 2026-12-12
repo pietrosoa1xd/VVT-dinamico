@@ -90,6 +90,8 @@
         <div class="room-share">
           <span id="role-label" class="role-pill">Jogador</span>
           <button id="copy-room-link" class="quiet-button" type="button">Copiar convite</button>
+          <button id="open-characters" class="quiet-button" type="button">Personagens</button>
+          <button id="open-handouts" class="quiet-button" type="button">Handouts</button>
           <button id="whatsapp-share" class="quiet-button" type="button">WhatsApp</button>
           <button id="back-to-lobby" class="icon-button" type="button" aria-label="Voltar para entrada" title="Sair da sala">↩</button>
         </div>
@@ -107,18 +109,10 @@
         <section class="map-panel card" aria-label="Mapa compartilhado">
           <div class="map-toolbar">
             <div class="map-tools">
-              <label class="token-name-control" for="token-name">Token <input id="token-name" maxlength="16" value="Aventureiro" aria-label="Nome do token"></label>
-              <label class="color-control" for="token-color">Cor <input id="token-color" type="color" value="#d7a95b" aria-label="Cor do token"></label>
-              <label class="token-size-control" for="token-size">Tamanho
-                <select id="token-size" aria-label="Tamanho do token"><option value="0.5">½</option><option value="1" selected>1</option><option value="1.5">1½</option><option value="2">2</option><option value="3">3</option></select>
-              </label>
-              <button id="add-token" class="tool-button" type="button"><span aria-hidden="true">＋</span> Token</button>
-              <button id="token-update" class="tool-button" type="button" disabled><span aria-hidden="true">✓</span> Salvar</button>
-              <button id="toggle-lantern" class="tool-button" type="button" disabled><span aria-hidden="true">◐</span> Lanterna</button>
-              <button id="token-image-button" class="tool-button" type="button" disabled><span aria-hidden="true">◉</span> Imagem</button>
-              <input id="token-image-file" type="file" accept="image/png,image/jpeg,image/webp" hidden>
-              <button id="remove-token" class="tool-button" type="button" disabled><span aria-hidden="true">−</span> Remover</button>
+
               <button id="background-button" class="tool-button" type="button" hidden><span aria-hidden="true">▧</span> Fundo</button>
+              <button id="remove-background" class="tool-button" type="button" hidden>Remover fundo</button>
+              <span id="background-status" class="small-note">Sem fundo</span>
               <input id="background-file" type="file" accept="image/png,image/jpeg,image/webp" hidden>
               <details id="token-properties" class="token-properties">
                 <summary>Propriedades</summary>
@@ -198,6 +192,12 @@
           <div class="canvas-wrap"><canvas id="board" tabindex="0" role="img" aria-label="Mapa quadriculado. Arraste áreas vazias para navegar e tokens autorizados para movê-los."></canvas>
             <div id="tool-popup" class="tool-popup" role="status" aria-live="polite" hidden></div>
             <div id="door-tooltip" class="door-tooltip" hidden></div>
+            <div id="handout-actions" class="handout-actions" hidden>
+              <strong id="handout-actions-title"></strong>
+              <button id="handout-actions-open" class="quiet-button" type="button">Abrir</button>
+              <button id="handout-actions-store" class="quiet-button" type="button">Guardar no inventário</button>
+              <button id="handout-actions-share" class="quiet-button" type="button">Compartilhar</button>
+            </div>
             <div id="shortcuts-panel" class="shortcuts-panel" role="dialog" aria-label="Atalhos do editor" hidden>
               <div class="shortcuts-heading"><h2>Atalhos do editor</h2><button id="shortcuts-close" class="quiet-button" type="button" aria-label="Fechar atalhos">×</button></div>
               <div id="shortcuts-content" class="shortcuts-content"></div>
@@ -211,6 +211,7 @@
             <div class="panel-heading"><div><p class="eyebrow">NA MESA</p><h2 id="members-heading">Participantes <span id="member-count" class="count-pill">0</span></h2></div><span class="online-mark" aria-hidden="true"></span></div>
             <ul id="member-list" class="member-list"></ul>
           </section>
+
           <section class="voice-section" aria-label="Chat de voz">
             <div class="voice-heading"><div><p class="eyebrow">ÁUDIO</p><h2>Voz da mesa</h2></div><div class="voice-controls"><button id="mic-toggle" class="quiet-button" type="button" aria-pressed="true" disabled>Silenciar</button><button id="voice-toggle" class="quiet-button" type="button" aria-pressed="false">Entrar na voz</button></div></div>
             <p id="voice-status" class="voice-status">Microfone desligado</p>
@@ -249,9 +250,130 @@
           </section>
         </aside>
       </div>
+      <aside id="characters-panel" class="characters-panel" aria-label="Personagens" hidden>
+        <div class="characters-panel-head">
+          <div><p class="eyebrow">MORGAN</p><h2>Personagens <span id="character-count" class="count-pill">0</span></h2></div>
+          <button id="characters-close" class="icon-button" type="button" aria-label="Fechar personagens">×</button>
+        </div>
+        <div class="characters-panel-body">
+          <div class="characters-panel-list">
+            <div id="character-list" class="character-list"></div>
+            <div class="character-toolbar"><button id="character-add" class="quiet-button" type="button">Criar personagem</button></div>
+          </div>
+          <div class="characters-panel-editor">
+            <div id="character-editor" class="character-editor" hidden>
+              <div class="character-editor-head"><strong id="character-editor-title">Ficha</strong><button id="character-close" class="icon-button" type="button" aria-label="Fechar ficha">×</button></div>
+              <div class="character-tabs" role="tablist">
+                <button class="character-tab active" data-character-tab="sheet" type="button" role="tab" aria-selected="true">Ficha</button>
+                <button class="character-tab" data-character-tab="inventory" type="button" role="tab" aria-selected="false">Inventário</button>
+                <button class="character-tab" data-character-tab="dice" type="button" role="tab" aria-selected="false">Dados</button>
+                <button class="character-tab" data-character-tab="token" type="button" role="tab" aria-selected="false">Token</button>
+              </div>
+              <div id="character-pane-sheet" class="character-pane">
+                <label for="character-name">Nome <input id="character-name" maxlength="32"></label>
+                <label for="character-visibility" class="master-only">Visibilidade <select id="character-visibility"><option value="owner">Dono + Mestre</option><option value="public">Todos</option><option value="master">Só Mestre</option></select></label>
+                <label for="character-owner" class="master-only">Dono <select id="character-owner"><option value="">Sem dono</option></select></label>
+                <div id="character-fields" class="character-fields"></div>
+                <button id="character-add-field" class="quiet-button" type="button">+ Campo</button>
+              </div>
+              <div id="character-pane-inventory" class="character-pane" hidden>
+                <div id="character-inventory" class="character-fields"></div>
+                <button id="character-add-item" class="quiet-button" type="button">+ Item</button>
+              </div>
+              <div id="character-pane-dice" class="character-pane" hidden>
+                <div id="character-dice-buttons" class="character-fields"></div>
+                <button id="character-add-die" class="quiet-button" type="button">+ Botão de dados</button>
+              </div>
+              <div id="character-pane-token" class="character-pane" hidden>
+                <fieldset class="character-token-config">
+                  <legend>Token no mapa</legend>
+                  <label for="character-token-image">Imagem <input id="character-token-image" type="file" accept="image/png,image/jpeg,image/webp"></label>
+                  <div class="character-token-row">
+                    <label for="character-token-color">Cor <input id="character-token-color" type="color" value="#d7a95b"></label>
+                    <label for="character-token-size">Tamanho <select id="character-token-size"><option value="0.5">½</option><option value="1" selected>1</option><option value="1.5">1½</option><option value="2">2</option><option value="3">3</option></select></label>
+                    <label for="character-token-render">Exibição <select id="character-token-render"><option value="circle">Circular</option><option value="body">Corpo inteiro</option></select></label>
+                  </div>
+                  <div class="character-token-actions">
+                    <button id="character-token-place" class="quiet-button" type="button">Colocar no mapa</button>
+                    <button id="character-token-sync" class="quiet-button" type="button">Atualizar token</button>
+                    <button id="character-token-remove" class="quiet-button" type="button">Tirar do mapa</button>
+                  </div>
+                  <p id="character-token-status" class="small-note"></p>
+                </fieldset>
+              </div>
+              <div class="character-editor-actions">
+                <button id="character-save" class="quiet-button" type="button">Salvar ficha</button>
+                <button id="character-remove" class="quiet-button" type="button">Excluir</button>
+              </div>
+              <p id="character-editor-note" class="small-note"></p>
+            </div>
+            <fieldset id="character-config" class="character-config master-only">
+              <legend>Permissões (Mestre)</legend>
+              <label class="token-check"><input id="character-allow-create" type="checkbox"> Jogadores podem criar personagens</label>
+              <label class="token-check"><input id="character-allow-edit" type="checkbox"> Jogadores podem editar a própria ficha</label>
+            </fieldset>
+          </div>
+        </div>
+      </aside>
+      <aside id="handouts-panel" class="characters-panel" aria-label="Handouts" hidden>
+        <div class="characters-panel-head">
+          <div><p class="eyebrow">MESA</p><h2>Handouts <span id="handout-count" class="count-pill">0</span></h2></div>
+          <button id="handouts-close" class="icon-button" type="button" aria-label="Fechar handouts">×</button>
+        </div>
+        <div class="characters-panel-body">
+          <div class="characters-panel-list">
+            <div id="handout-list" class="character-list"></div>
+            <div class="character-toolbar"><button id="handout-add" class="quiet-button" type="button">Criar handout</button></div>
+          </div>
+          <div class="characters-panel-editor">
+            <div id="handout-editor" class="character-editor" hidden>
+              <div class="character-editor-head"><strong id="handout-editor-title">Handout</strong><button id="handout-editor-close" class="icon-button" type="button" aria-label="Fechar handout">×</button></div>
+              <label for="handout-name">Nome <input id="handout-name" maxlength="64"></label>
+              <label for="handout-note">Nota (opcional) <textarea id="handout-note" rows="3" maxlength="2000"></textarea></label>
+              <label for="handout-image">Imagem <input id="handout-image" type="file" accept="image/png,image/jpeg,image/webp"></label>
+              <div class="character-editor-actions">
+                <button id="handout-save" class="quiet-button" type="button">Salvar</button>
+                <button id="handout-place" class="quiet-button" type="button">Colocar no mapa</button>
+                <button id="handout-remove" class="quiet-button" type="button">Excluir</button>
+              </div>
+              <p id="handout-note-status" class="small-note"></p>
+            </div>
+            <details id="token-tools" class="character-editor">
+              <summary>Tokens avulsos (NPCs e objetos)</summary>
+              <div class="map-tools">
+              <label class="token-name-control" for="token-name">Token <input id="token-name" maxlength="16" value="Aventureiro" aria-label="Nome do token"></label>
+              <label class="color-control" for="token-color">Cor <input id="token-color" type="color" value="#d7a95b" aria-label="Cor do token"></label>
+              <label class="token-size-control" for="token-size">Tamanho
+                <select id="token-size" aria-label="Tamanho do token"><option value="0.5">½</option><option value="1" selected>1</option><option value="1.5">1½</option><option value="2">2</option><option value="3">3</option></select>
+              </label>
+              <button id="add-token" class="tool-button" type="button"><span aria-hidden="true">＋</span> Token</button>
+              <button id="token-update" class="tool-button" type="button" disabled><span aria-hidden="true">✓</span> Salvar</button>
+              <button id="toggle-lantern" class="tool-button" type="button" disabled><span aria-hidden="true">◐</span> Lanterna</button>
+              <button id="token-image-button" class="tool-button" type="button" disabled><span aria-hidden="true">◉</span> Imagem</button>
+              <input id="token-image-file" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+              <button id="remove-token" class="tool-button" type="button" disabled><span aria-hidden="true">−</span> Remover</button>
+              </div>
+            </details>
+            <p id="handout-player-note" class="small-note" hidden>Clique em um handout revelado para abrir.</p>
+          </div>
+        </div>
+      </aside>
+      <div id="handout-viewer" class="handout-viewer" role="dialog" aria-label="Handout" hidden>
+        <div class="handout-viewer-card">
+          <div class="character-editor-head"><strong id="handout-viewer-title">Handout</strong><button id="handout-viewer-close" class="icon-button" type="button" aria-label="Fechar visualização">×</button></div>
+          <p id="handout-viewer-description" class="small-note"></p>
+          <img id="handout-viewer-image" class="handout-viewer-image" alt="" hidden>
+          <pre id="handout-viewer-text" class="handout-viewer-text"></pre>
+        </div>
+      </div>
+      <div id="handout-table-banner" class="handout-table-banner" hidden>
+        <span id="handout-table-title"></span>
+        <button id="handout-table-open" class="quiet-button" type="button">Abrir</button>
+      </div>
     </section>
 
     <div id="notice" class="notice" role="status" aria-live="polite"></div>
+    <div id="dice-popups" class="dice-popups" aria-live="polite"></div>
   </main>
   <footer class="footer"><span>VTT Dinâmico</span><span>Feito para histórias compartilhadas</span></footer>
 </body>
