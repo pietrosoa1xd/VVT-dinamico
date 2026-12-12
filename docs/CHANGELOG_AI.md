@@ -1,5 +1,117 @@
 # Alterações da implementação
 
+## Fechamento de portas por duplo clique e hitbox da folha — 2026-12-12
+
+- A detecção de porta agora considera tanto o vão quanto a folha no ângulo atual; antes, com a porta aberta e girada, o usuário apontava para a folha visível e o sistema não encontrava a porta.
+- Hover redesenhado quando muda (o destaque não atualizava o Canvas).
+- Tooltip e cursor distinguem permissão e bloqueio físico: porta aberta com token na trajetória mostra `not-allowed` e o fechamento é recusado antes do envio, mantendo a validação do servidor.
+- Debounce de alternância reduzido para 250 ms.
+- Testes: 115/115; navegador validou abrir, fechar com a folha girada e recusa de fechamento com token na trajetória.
+
+## Portas por duplo clique, hover e impulso entre tokens — 2026-12-12
+
+- Portas: interação por **duplo clique** (mouse) ou duplo toque, com hover destacando a porta, cursor de interação e tooltip com estado/permissão; clique simples não altera nada. A regra vale para Mestre e jogador autorizado, com validação de permissão no servidor.
+- Massa dos tokens (`mass`, padrão 1, 0,1–10, configurável pelo Mestre) persistida em ACM v8; v1–v7 carregam com massa 1.
+- Impulso: ao colidir, o servidor calcula o contato, a velocidade pretendida e as massas; o token atingido é empurrado/arremessado respeitando paredes, portas e demais tokens, com limite de deslocamento e cooldown. O cliente envia também a intenção do movimento para que o impacto seja calculado mesmo quando a posição já está no contato.
+- O token atingido é animado no cliente pelo evento `token:empurrado`; a posição final vem do snapshot autoritativo.
+- Testes: 115/115; navegador validou hover, clique simples sem efeito, abertura por duplo clique e deslocamento por impulso sem sobreposição.
+
+## Atalhos do editor centralizados e painel de ajuda — 2026-12-12
+
+- Novo `lib/editor-shortcuts.js`: mapa único de atalhos usado pelo handler de teclado e pelo painel de ajuda.
+- `Ctrl+O` alterna ortogonal, `Ctrl+P` seleciona paredes, `Ctrl+D` portas e `Ctrl+R` desenho contínuo, com popup temporário no mapa (1,8 s) e sem recarregar/imprimir/abrir favoritos ou arquivos.
+- Popup discreto sobre o Canvas, sem bloquear o mouse, substituído quando outro atalho é usado.
+- Corrigida a guarda de foco: só campos de digitação (texto, textarea, contenteditable) bloqueiam atalhos; sliders, selects e checkboxes não bloqueiam mais `Ctrl+Z`, `Delete` etc.
+- Botão `?` com painel “Atalhos do editor” gerado a partir da mesma lista, fechando por botão, clique fora ou Escape sem cancelar a operação em andamento.
+- Testes: 112/112; navegador validou cada atalho, a guarda de texto, o slider focado, o `Ctrl+R` real sem reload e o painel de ajuda.
+
+## Simplificação do editor: CAD removido, F8 e desenho contínuo preservados — 2026-12-12
+
+- Removidos a linha de comando CAD, o parser de comandos, os indicadores de precisão, o object snap, o polar tracking, o dynamic input, as ferramentas booleanas de Fog e o evento `visao:fog:regiao`; `lib/cad.js` e `tests/cad.test.js` foram excluídos.
+- Preservados o desenho contínuo de paredes e o modo ortogonal, agora em `lib/walls.js` (`applyOrtho`) e acionado por F8 ou pelo checkbox **Ortogonal**, com indicador na interface.
+- A grade visual voltou a ser sempre desenhada; não há mais alternância de snap CAD.
+- Atalhos convencionais (`Ctrl+C/V`, `Delete`, `Ctrl+Z`, `Ctrl+Shift+Z`, `Ctrl+Y`, `Esc`) mantidos.
+- Enter encerra o desenho contínuo; Escape cancela.
+- Testes: 107/107; navegador validou F8 horizontal/vertical, desenho contínuo conectado e diagonal com F8 desligado.
+
+## Auditoria funcional do CAD e colisão obrigatória — 2026-12-12
+
+- `F7` agora alterna a **grade visual** (antes alternava o snap); `F3` controla snap de grade + object snap.
+- `C` passou a funcionar também para paredes, gerando uma aproximação poligonal real (antes só criava região de Fog).
+- `FOG ADD`, `FOG REMOVE`, `FOG REVEAL`, `FOG HIDE` e `FOG CLEAR` (com confirmação em duas etapas) adicionados à linha de comando.
+- `E` mantém o comando ativo para apagar vários elementos em sequência.
+- Pontos de controle: paredes selecionadas mostram alças arrastáveis nas extremidades, com prévia e atualização no servidor.
+- Grade de snap configurável e incremento polar configurável (5°/15°/30°/45°); leitura dinâmica de distância/ângulo desenhada no Canvas.
+- Colisão entre tokens passou a ser obrigatória (a propriedade antiga não desabilita), e o servidor usa a mesma resolução física do cliente.
+- Abertura automática de porta removida; interação somente por clique.
+- Testes: 114/114; navegador validou F7 visual, C, FOG ADD/REVEAL, E múltiplo e alças de extremidade.
+
+## Colisão obrigatória, atalhos, portas por clique e editor CAD — 2026-12-11
+
+- Colisão entre tokens passou a ser obrigatória: a propriedade `collision` antiga é preservada no ACM, mas não desabilita mais o contato entre personagens. O servidor usa a mesma resolução física do cliente e rejeita travessia por salto. Tokens legados empilhados podem se separar.
+- Tokens novos são posicionados no ponto livre mais próximo quando o local pedido está ocupado.
+- Portas: removida a abertura automática por contato; abertura/fechamento continuam por clique (Mestre e jogador autorizado), com folha física, dobradiça, direção, ângulo e animação.
+- Atalhos contextuais: `Ctrl+C`, `Ctrl+V`, `Delete`, `Ctrl+Z`, `Ctrl+Shift+Z`, `Ctrl+Y` e `Escape`, com guarda de foco em campos de texto e respeito a permissões.
+- Histórico unificado no servidor para paredes, portas, tokens (criar/remover/mover/editar) e pintura de Fog, com desfazer/refazer e limite de 40 operações. O histórico é de sessão e não vai para o ACM.
+- Editor CAD simplificado (`lib/cad.js`): linha de comando (`L`, `PL`, `REC`, `C`, `O`, `M`, `CO`, `RO`, `TR`, `EX`, `E`, `D`, `FOG`, `UNION`, `SUBTRACT`, `INTERSECT`, `ESC`), aliases, snap de grade, object snap (extremidade/interseção/ponto médio), ortogonal, polar tracking, entrada de coordenadas/distância/ângulo, retângulo, offset, mover/copiar/rotacionar, aparar/estender, polilinha contínua e porta.
+- Fog CAD: regiões poligonais/círculos aplicadas no servidor como união, subtração ou interseção sobre a máscara de áreas ocultas, com validação e histórico.
+- Testes: 114/114; navegador validou comandos CAD, indicadores F3/F7/F8, atalhos de copiar/colar/excluir/desfazer/refazer e a guarda de digitação.
+
+## Colisão física no cliente, portas articuladas e corpo inteiro recortado — 2026-12-11
+
+- Novo `lib/movement.js`: resolução de movimento com busca binária (CCD), deslizamento por eixo, modo snap e colisão varrida contra tokens. O renderer usa a resolução durante o arraste, então o token encosta e para em vez de atravessar e voltar; o servidor continua validando.
+- Erros de movimento durante o arraste não geram mais pop-up; o estado autoritativo reconcilia em silêncio.
+- Portas passaram a ser folhas físicas: dobradiça (início/fim), direção de abertura, ângulo configurável, estado aberto/fechado e animação. A colisão usa o segmento atual da folha; fechar valida a varredura completa; abrir automaticamente por contato é opcional.
+- Editor do Mestre ganhou polilinha contínua, propriedades de porta e desenho com o ponto de soltura correto.
+- Tokens de corpo inteiro agora recortam apenas margens totalmente transparentes (alpha ≤ 8), preservando todos os pixels visíveis, e usam o retângulo recortado para desenho, borda, seleção, nome e hit test. Aviso ao enviar imagem não quadrada em modo circular.
+- ACM v7 persiste dobradiça, direção, ângulo e abertura automática das portas; v1–v6 continuam carregando com defaults.
+- Testes: 104/104; navegador validou parada no contato, deslizamento, porta aberta por jogador e recorte de corpo inteiro.
+
+## Colisão finalizada, paredes/portas e tokens de corpo inteiro — 2026-12-11
+
+- Colisão entre tokens mantida e coberta por teste de corrida multissessão: dois jogadores movendo para a mesma célula resultam em exatamente um vencedor, sem sobreposição. A regra documentada é que a colisão só vale entre dois tokens com `collision` ativo.
+- Novo módulo `lib/walls.js`: segmentos com espessura, validação, interseção segmento × footprint varrido do token (exata por união de quadrados e paralelogramos), porta aberta/fechada, subtração do trecho de parede ocupado pela porta e distância ponto-segmento para seleção.
+- Paredes e portas no servidor: criação/edição/remoção restritas ao Mestre, limite de 500, autorização, validação atômica, histórico com desfazer/refazer no servidor, sincronização por Socket.IO e bloqueio de movimento/travessia. Portas podem ser abertas por jogadores somente se o Mestre habilitar; fechar sobre um token é recusado.
+- O editor do Mestre desenha paredes/portas em coordenadas do mundo, com ferramenta Navegar/Parede/Porta/Selecionar, espessura, exclusão, estado da porta, desfazer/refazer e permissão de interação. Jogadores nunca veem paredes; portas aparecem apenas quando a interação está habilitada.
+- Tokens de corpo inteiro: novo `lib/token-render.js` com enquadramento proporcional testável; borda, contorno de seleção, nome e área de clique agora seguem a imagem desenhada em vez do quadrado do footprint.
+- ACM v6: persiste paredes, portas (incluindo estado aberto/fechado) e a permissão de interação; v1–v5 continuam carregando com defaults seguros.
+- Testes: 94/94; validação em navegador com Mestre + dois jogadores cobrindo bloqueio por parede, porta aberta/fechada e imagem de corpo inteiro.
+
+## Iluminação vetorial, lanternas individuais e dia/noite — 2026-12-10
+
+- Causa do brilho “circular/blocado”: a visão era uma máscara de 201 × 201 células (1 pixel por célula) esticada para a tela, e o ângulo padrão era 360°. A escuridão passou a ser desenhada vetorialmente na resolução da tela (setores de círculo com antialiasing), mantendo o Fog em células.
+- O ângulo padrão de tokens novos passou a 90° (cone); 360° continua disponível e produz luz circular.
+- Lanternas individuais: a escuridão usa somente as lanternas dos tokens do próprio jogador (união de vários tokens), com filtro por `ownerId`; a de um jogador não afeta a visão de outro. O dono alterna a própria lanterna por `L`/botão; alcance e ângulo continuam do Mestre, agora com atualização ao vivo ao soltar o controle.
+- Neblina ambiente some apenas na visão do jogador que tem lanterna ligada e volta ao desligar; é individual e não interfere nos demais.
+- Iluminação ambiente: modos Dia, Entardecer, Noite e Personalizado, controlados pelo Mestre e sincronizados. A escuridão ambiente combina com a escuridão das lanternas (o cone permanece iluminado à noite) e o Fog continua tendo precedência.
+- ACM v5: persiste modo/intensidade da iluminação ambiente. ACM v1–v4 continuam carregando; v2/v3 convertem a máscara antiga e v4 recebe ambientação padrão (Dia).
+- Testes: 73/73 aprovados; validação manual em navegador com Mestre + dois jogadores cobrindo cones independentes, borda suave, neblina individual, dia/entardecer/noite e Fog + lanterna.
+
+## Fog por áreas, Neblina ambiente, lanterna e rotação por scroll — 2026-12-10
+
+- Fog of War passou de “máscara de células reveladas” para “máscara de células ocultas”: ligar o Fog não cobre mais o mapa inteiro; o Mestre pinta somente as áreas que devem ficar ocultas, com pincéis de esconder/revelar, pintura interpolada e em lote.
+- Aparência do Fog configurável: cor (padrão preto) e opacidade (0–1), com prévia semitransparente para o Mestre e botão “Limpar Fog”.
+- Neblina deixou de ser a máscara de visão pessoal e virou efeito ambiente com intensidade/opacidade configurável, desenhado sob os tokens; não bloqueia tokens, movimento ou iluminação.
+- Lanterna: tecla `L` alterna a lanterna do token selecionado (o dono pode alternar a própria; alcance e ângulo continuam restritos ao Mestre). O cone segue a rotação do token, respeita o alcance/ângulo e não atravessa áreas ocultas pelo Fog. Fora do cone, a visão do jogador fica escura enquanto a lanterna está ligada; desligar restaura a visão normal.
+- Rotação por roda do mouse sobre o token selecionado, com prévia local em tempo real, envio com debounce e limite de taxa próprio. Sem token selecionado, a roda continua dando zoom no mapa.
+- ACM v4: persiste a máscara de áreas ocultas, cor/opacidade do Fog, intensidade da Neblina e os campos de lanterna. ACM v1/v2/v3 continuam carregando; a máscara antiga de células reveladas é invertida para preservar a imagem original.
+- Visão: `lib/vision.js` agora expõe `buildVisionLayers` (visível/Fog/escuridão), máscara invertida e consulta de célula oculta; a máscara do renderer tem cache por chave e o Mestre recebe prévia do Fog.
+- Testes: 71/71 aprovados; validação manual em navegador com duas abas (Mestre e jogador) cobrindo Fog por áreas, cor/opacidade, Neblina, tecla L, escuridão fora do cone e rotação por scroll.
+
+## Revisão técnica da base, FOV e estabilidade — 2026-12-10
+
+- Corrigida a falha da suíte: `token:atualizar` agora respeita token bloqueado para jogadores (o Mestre continua controlando). Baseline real: 61/62; final: 69/69.
+- Neblina ganhou FOV direcional: alcance de 1 a 12 células, abertura de 30° a 360°, direção pela rotação do token (0° = norte, horário) e 360° circular. Campos `lanternRadius`/`lanternAngle` são do Mestre, sincronizados e persistidos.
+- ACM passou a v3 para persistir FOV; v1 e v2 continuam carregando com defaults (raio 3 / ângulo 360) e reexportam em v3.
+- Pintura do Fog interpolada entre células e enviada em lotes de até 32, aplicados atomicamente no servidor, com uma transmissão de estado por lote.
+- Máscara de visão agora tem cache por chave (sala/modos/bitmap/lanternas) em vez de identidade do snapshot; visibilidade de token usa a célula central.
+- Handshake de sessão inexistente retorna `SESSION_INVALID`; o cliente limpa `sessionStorage`, sai da mesa e volta ao lobby em vez de ficar preso.
+- Link local prioriza interface física de LAN em vez do IP de rota (que poderia ser VPN).
+- Removido snapshot duplicado na entrada da sala; corrigida corrida do `waitForSocketConnection`.
+- Voz: oferta sem resposta é refeita após 8 s pelo lado de menor ID; TURN opcional via `VTT_TURN_URL`/`VTT_TURN_USERNAME`/`VTT_TURN_CREDENTIAL`.
+- Painel do túnel mostra o motivo da indisponibilidade e orienta a confirmação do LocalTunnel.
+- Documentação: adicionados `REVIEW_AUDIT.md`, `BASELINE_BACKLOG.md` e `MANUAL_TEST_GUIDE.md`; atualizados `TESTING.md` (baseline real corrigido), `ARCHITECTURE.md`, `PROJECT_SPEC.md` e `SECURITY.md`.
+
 ## Visão, controles de token e expulsão — 2026-10-23
 
 - Adicionados Fog de War por bitmap e Neblina por lanterna pessoal de três células; ambos começam desligados e sincronizam via Socket.IO. A interface usa máscara Canvas individual, preservando a limitação aceita de que o fundo completo chega ao navegador.

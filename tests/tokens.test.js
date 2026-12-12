@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createMaster, emit, joinRoom, startTestServer } = require('./helpers');
+const { tokensOverlap } = require('../lib/token-collision');
 
 test('jogador cria e move seu token, mas não controla o token alheio', async (t) => {
   const server = await startTestServer(t);
@@ -72,6 +73,7 @@ test('movimento livre aceita frações e o Mestre pode alternar o snap validado 
     id: created.tokenId, name: 'Batedor', x: 7.35, y: 9.62, color: '#44AA77', ownerId: result.state.meuMemberId,
     ownerName: 'Jogador', size: 1, renderMode: 'circle', rotation: 0, flipX: false, opacity: 1, showName: true,
     borderColor: '#141017', borderWidth: 1.5, locked: false, collision: false, lantern: false,
+    lanternRadius: 3, lanternAngle: 90, mass: 1,
   });
 
   await emit(master, 'mapa:modo', { snapToGrid: true });
@@ -258,11 +260,14 @@ test('colisão rejeita sobreposição atomicamente e movimento snap que criaria 
   assert.equal((await emit(master, 'token:atualizar', { tokenId: first.tokenId, collision: true })).ok, true);
   assert.equal((await emit(master, 'token:atualizar', { tokenId: second.tokenId, collision: true })).ok, true);
 
-  const denied = await emit(player, 'token:mover', { tokenId: first.tokenId, x: 1.5, y: 2 });
-  assert.equal(denied.ok, false);
-  assert.deepEqual({ x: server.rooms.get(room.roomId).tokens.get(first.tokenId).x, y: server.rooms.get(room.roomId).tokens.get(first.tokenId).y }, { x: 1, y: 2 });
-  const edge = await emit(player, 'token:mover', { tokenId: first.tokenId, x: 3, y: 2 });
-  assert.deepEqual({ ok: edge.ok, x: edge.x }, { ok: true, x: 3 });
+  const beforeSecond = { x: server.rooms.get(room.roomId).tokens.get(second.tokenId).x };
+  const stopped = await emit(player, 'token:mover', { tokenId: first.tokenId, x: 1.5, y: 2 });
+  assert.equal(stopped.ok, true, 'o movimento é resolvido fisicamente, sem erro');
+  const afterImpact = server.rooms.get(room.roomId);
+  assert.equal(tokensOverlap(afterImpact.tokens.get(first.tokenId), afterImpact.tokens.get(second.tokenId)), false);
+  assert.ok(afterImpact.tokens.get(second.tokenId).x > beforeSecond.x, 'o token atingido recebe impulso');
+  const around = await emit(player, 'token:mover', { tokenId: first.tokenId, x: 1, y: 4 });
+  assert.deepEqual({ ok: around.ok, x: around.x, y: around.y }, { ok: true, x: 1, y: 4 });
 
   const largeFirst = await emit(player, 'token:add', { name: 'C', x: 10.5, y: 12, size: 1.5, color: '#aa55cc' });
   const largeSecond = await emit(player, 'token:add', { name: 'D', x: 12, y: 12, size: 1.5, color: '#44aa77' });
@@ -278,23 +283,20 @@ test('colisão rejeita sobreposição atomicamente e movimento snap que criaria 
   player.close();
 });
 
-test('ativar colisão ou aumentar tamanho não confirma alteração que gere sobreposição', async (t) => {
+test('aumentar tamanho não confirma alteração que gere sobreposição', async (t) => {
   const server = await startTestServer(t);
   const { socket: master, room } = await createMaster(server);
   const { socket: player } = await joinRoom(server, room.roomId, 'Jogador');
-  const first = await emit(player, 'token:add', { name: 'A', x: 20, y: 20, color: '#aa55cc' });
-  const second = await emit(player, 'token:add', { name: 'B', x: 20, y: 20, color: '#44aa77' });
-  assert.equal((await emit(master, 'token:atualizar', { tokenId: first.tokenId, collision: true })).ok, true);
-  const overlap = await emit(master, 'token:atualizar', { tokenId: second.tokenId, collision: true });
-  assert.equal(overlap.ok, false);
-  assert.equal(server.rooms.get(room.roomId).tokens.get(second.tokenId).collision, false);
-
   await emit(master, 'mapa:modo', { snapToGrid: false });
-  const distant = await emit(player, 'token:add', { name: 'C', x: 21.5, y: 20, color: '#aa55cc' });
-  assert.equal((await emit(master, 'token:atualizar', { tokenId: distant.tokenId, collision: true })).ok, true);
-  const resize = await emit(master, 'token:atualizar', { tokenId: distant.tokenId, size: 3 });
+  const first = await emit(player, 'token:add', { name: 'A', x: 20, y: 20, color: '#aa55cc' });
+  const second = await emit(player, 'token:add', { name: 'B', x: 21, y: 20, color: '#44aa77' });
+  assert.equal(second.ok, true);
+  const resize = await emit(master, 'token:atualizar', { tokenId: first.tokenId, size: 3 });
   assert.equal(resize.ok, false);
-  assert.equal(server.rooms.get(room.roomId).tokens.get(distant.tokenId).size, 1);
+  assert.equal(server.rooms.get(room.roomId).tokens.get(first.tokenId).size, 1);
+
+  const distant = await emit(player, 'token:add', { name: 'C', x: 30, y: 20, color: '#aa55cc' });
+  assert.equal((await emit(master, 'token:atualizar', { tokenId: distant.tokenId, size: 3 })).ok, true);
   master.close();
   player.close();
 });

@@ -7,6 +7,10 @@ const desktop = window.vttDesktop || null;
 const boardCamera = window.VttBoardCamera;
 const inviteUrlTools = window.VttInviteUrl;
 const visionTools = window.VttVision;
+const wallTools = window.VttWalls;
+const movementTools = window.VttMovement;
+const editorShortcuts = window.VttEditorShortcuts;
+const tokenRenderTools = window.VttTokenRender;
 const socket = io({
   auth: { sessionToken: sessionStorage.getItem(sessionKey) || undefined },
   reconnection: true,
@@ -29,12 +33,32 @@ let lastMoveSentAt = 0;
 let activePointers = new Map();
 let spaceHeld = false;
 let drawQueued = false;
-let visionMaskState = null;
-let visionMaskCanvas = null;
+let fogOverlayKey = null;
+let fogOverlayCanvas = null;
+let darknessCanvas = null;
+let masterFogKey = null;
+let masterFogCanvas = null;
+const rotationPreviews = new Map();
+const rotationSends = new Map();
+let wallDraft = null;
+let selectedWallId = null;
+let polylineAnchor = null;
+let clipboard = null;
+let lastPointerCell = null;
+let wallHandleDrag = null;
+let hoveredDoorId = null;
+let lastDoorAction = null;
+let lastTouchTap = null;
+let touchStart = null;
+const doorAnimations = new Map();
+const pushAnimations = new Map();
 let currentBackground = null;
 let backgroundImage = null;
 const tokenImages = new Map();
+const tokenImageBounds = new Map();
 let noticeTimer = null;
+let fogQueue = [];
+let fogFlushTimer = null;
 let dicePanelStateKey = '';
 let editingDiceButtonId = null;
 let voiceDesired = false;
@@ -81,7 +105,8 @@ function waitForSocketConnection(timeoutMs = 15000) {
     const onConnect = () => finish(resolve);
     const timer = window.setTimeout(() => finish(reject, new Error('O VTT ainda está reconectando. Verifique sua conexão e tente novamente.')), timeoutMs);
     socket.once('connect', onConnect);
-    resumeSocketIfNeeded();
+    if (socket.connected) finish(resolve);
+    else resumeSocketIfNeeded();
   });
 }
 
@@ -135,6 +160,17 @@ function updateConnection(info) {
   byId('public-link').textContent = info.linkPublico || 'Desativado';
   byId('table-public-link').textContent = info.linkPublico || 'Desativado';
   const tunnelLabel = isOnline ? `Ativo${tunnel.provider ? ` · ${tunnel.provider}` : ''}` : tunnel.status === 'starting' ? 'Iniciando…' : tunnel.status === 'unavailable' ? 'Indisponível' : 'Desativado';
+  const tunnelHelp = byId('tunnel-help');
+  if (tunnel.status === 'unavailable' && tunnel.error) {
+    tunnelHelp.hidden = false;
+    tunnelHelp.textContent = `Túnel indisponível: ${tunnel.error} O link local continua funcionando.`;
+  } else if (isOnline && tunnel.provider === 'localtunnel') {
+    tunnelHelp.hidden = false;
+    tunnelHelp.textContent = 'O LocalTunnel pode pedir confirmação antes de abrir: no PC do Mestre, acesse https://loca.lt/mytunnelpassword e informe o IP exibido na página do celular.';
+  } else {
+    tunnelHelp.hidden = true;
+    tunnelHelp.textContent = '';
+  }
   for (const id of ['tunnel-status', 'table-tunnel-status']) {
     const status = byId(id);
     status.replaceChildren();
@@ -197,14 +233,35 @@ function showTable(state) {
     ...previous,
     ...state,
     tokens,
+    walls: Object.hasOwn(state, 'walls') ? state.walls : previous?.walls || [],
     fundo: Object.hasOwn(state, 'fundo') ? state.fundo : previous?.fundo || null,
   };
   const liveTokenIds = new Set(tokens.map((token) => token.id));
   for (const tokenId of tokenImages.keys()) if (!liveTokenIds.has(tokenId)) tokenImages.delete(tokenId);
+  for (const tokenId of rotationPreviews.keys()) if (!liveTokenIds.has(tokenId)) rotationPreviews.delete(tokenId);
+  for (const tokenId of pushAnimations.keys()) if (!liveTokenIds.has(tokenId)) pushAnimations.delete(tokenId);
+  for (const token of tokens) {
+    const preview = rotationPreviews.get(token.id);
+    if (preview !== undefined && Math.abs(preview - token.rotation) < 0.01) rotationPreviews.delete(token.id);
+  }
+  const previousWalls = new Map((previous?.walls || []).map((wall) => [wall.id, wall]));
+  for (const wall of roomState.walls || []) {
+    const old = previousWalls.get(wall.id);
+    if (wall.kind === 'porta' && old && old.open !== wall.open) {
+      const from = doorAngle(old);
+      doorAnimations.set(wall.id, { from, to: wall.open ? (wall.openAngle ?? 90) : 0, startedAt: performance.now() });
+    }
+  }
+  for (const id of doorAnimations.keys()) {
+    if (!(roomState.walls || []).some((wall) => wall.id === id)) doorAnimations.delete(id);
+  }
   if (!roomState.tokens.some((token) => token.id === selectedTokenId)) selectedTokenId = null;
   if (previousRoomId !== state.id) {
     cameraCentered = false;
     selectedTokenId = null;
+    selectedWallId = null;
+    wallDraft = null;
+    byId('wall-tool').value = 'none';
   }
   if (Object.hasOwn(state, 'fundo') && state.fundo !== currentBackground) setBackground(state.fundo);
   byId('lobby-screen').hidden = true;
@@ -216,8 +273,19 @@ function showTable(state) {
   byId('background-button').hidden = !isMaster;
   byId('movement-mode').disabled = !isMaster;
   byId('vision-admin-controls').hidden = !isMaster;
-  byId('fog-enabled').checked = roomState.fog?.enabled === true;
-  byId('mist-enabled').checked = roomState.mistEnabled === true;
+  byId('wall-admin-controls').hidden = !isMaster;
+  syncField('fog-enabled', 'checked', roomState.fog?.enabled === true);
+  syncField('mist-enabled', 'checked', roomState.mistEnabled === true);
+  syncField('fog-color', 'value', roomState.fog?.color || '#000000');
+  syncField('fog-opacity', 'value', String(roomState.fog?.opacity ?? 1));
+  syncField('mist-opacity', 'value', String(roomState.mistOpacity ?? 0.3));
+  syncField('ambient-mode', 'value', roomState.ambient?.mode || 'dia');
+  syncField('ambient-level', 'value', String(roomState.ambient?.level ?? 1));
+  syncField('doors-interactive', 'checked', roomState.doorsInteractive === true);
+  syncVisionLabels();
+  if (!isMaster) selectedWallId = null;
+  if (selectedWallId && !(roomState.walls || []).some((wall) => wall.id === selectedWallId)) selectedWallId = null;
+  updateWallControls();
   byId('token-master-properties').hidden = !isMaster;
   byId('save-acm').hidden = !desktop || !isMaster;
   byId('load-acm').hidden = !desktop || !isMaster;
@@ -237,11 +305,32 @@ function showTable(state) {
     renderDicePanel();
   }
   updateTokenControls(roomState.tokens.find((token) => token.id === selectedTokenId), false);
+  const selected = roomState.tokens.find((token) => token.id === selectedTokenId);
+  if (selected) {
+    syncField('token-rotation', 'value', String(tokenRotation(selected)));
+    byId('token-rotation-value').textContent = `${Math.round(tokenRotation(selected))}°`;
+  }
   if (voiceJoined && previousMembers !== roomState.memberRevision) syncVoicePeers();
   queueDraw();
   const visibleTokenCount = roomState.tokens.filter(tokenVisibleToMe).length;
   const tokenCount = `${visibleTokenCount} ${visibleTokenCount === 1 ? 'token visível' : 'tokens visíveis'}`;
   if (byId('token-count').textContent !== tokenCount) byId('token-count').textContent = tokenCount;
+  const ownLanternOn = !isMaster && roomState.tokens.some((token) => token.lantern === true && token.ownerId === roomState.meuMemberId);
+  const visionHint = byId('vision-hint');
+  visionHint.hidden = !ownLanternOn;
+  visionHint.textContent = ownLanternOn ? 'Lanterna ligada: a visão fica limitada ao cone. Pressione L para alternar.' : '';
+}
+
+function syncField(id, property, value) {
+  const element = byId(id);
+  if (document.activeElement === element) return;
+  if (element[property] !== value) element[property] = value;
+}
+
+function syncVisionLabels() {
+  byId('fog-opacity-value').textContent = `${Math.round(Number(byId('fog-opacity').value) * 100)}%`;
+  byId('mist-opacity-value').textContent = `${Math.round(Number(byId('mist-opacity').value) * 100)}%`;
+  byId('ambient-level-value').textContent = `${Math.round(Number(byId('ambient-level').value) * 100)}%`;
 }
 
 function setBackground(dataUrl) {
@@ -502,6 +591,7 @@ function queueDraw() {
   requestAnimationFrame(() => {
     drawQueued = false;
     drawBoard();
+    if (pushAnimations.size || [...doorAnimations.values()].some((animation) => performance.now() - animation.startedAt < (wallTools?.DOOR_DURATION || 260))) queueDraw();
   });
 }
 
@@ -564,30 +654,36 @@ function drawBoard() {
   }
   context.stroke();
 
+  drawMist(context, worldSize, light);
+  drawWalls(context, cell);
+  const isMaster = isMasterView();
+
   for (const token of roomState?.tokens || []) {
-    const position = dragPosition?.tokenId === token.id ? dragPosition : token;
+    const position = dragPosition?.tokenId === token.id ? dragPosition : (pushPosition(token) || token);
     const centerX = (position.x + .5) * cell;
     const centerY = (position.y + .5) * cell;
     const radius = cell * .38 * (token.size || 1);
     const image = getTokenImage(token);
     const side = cell * (token.size || 1);
     const bodyMode = token.renderMode === 'body' && Boolean(image);
+    const bodyBounds = bodyMode ? getImageVisibleBounds(token.image, image) : null;
+    const bodyRect = bodyMode
+      ? tokenRenderTools.bodyImageRect(bodyBounds.sw, bodyBounds.sh, side)
+      : null;
     const flipped = token.flipX === true;
     context.save();
     context.translate(centerX, centerY);
-    context.rotate((token.rotation || 0) * Math.PI / 180);
+    context.rotate(tokenRotation(token) * Math.PI / 180);
     if (flipped) context.scale(-1, 1);
     context.globalAlpha = token.opacity ?? 1;
     context.fillStyle = token.color;
     if (bodyMode) {
-      const scale = Math.min(side / image.naturalWidth, side / image.naturalHeight);
-      const drawWidth = image.naturalWidth * scale;
-      const drawHeight = image.naturalHeight * scale;
-      context.drawImage(image, -drawWidth / 2, -drawHeight / 2, drawWidth, drawHeight);
+      context.drawImage(image, bodyBounds.sx, bodyBounds.sy, bodyBounds.sw, bodyBounds.sh,
+        -bodyRect.width / 2, -bodyRect.height / 2, bodyRect.width, bodyRect.height);
       if (token.borderWidth > 0) {
         context.lineWidth = token.borderWidth / camera.zoom;
         context.strokeStyle = token.borderColor || '#141017';
-        context.strokeRect(-side / 2, -side / 2, side, side);
+        context.strokeRect(-bodyRect.width / 2, -bodyRect.height / 2, bodyRect.width, bodyRect.height);
       }
     } else {
       context.beginPath();
@@ -620,7 +716,7 @@ function drawBoard() {
     context.restore();
     if (token.id === selectedTokenId) {
       context.beginPath();
-      if (bodyMode) context.rect(centerX - side / 2, centerY - side / 2, side, side);
+      if (bodyMode) context.rect(centerX - bodyRect.width / 2, centerY - bodyRect.height / 2, bodyRect.width, bodyRect.height);
       else context.arc(centerX, centerY, radius + 2 / camera.zoom, 0, Math.PI * 2);
       context.lineWidth = 2 / camera.zoom;
       context.strokeStyle = light ? '#30243b' : '#fff4d4';
@@ -630,52 +726,485 @@ function drawBoard() {
       context.fillStyle = light ? '#292530' : '#eeeaf4';
       context.font = `${10 / camera.zoom}px system-ui, sans-serif`;
       context.textAlign = 'center';
-      context.fillText(token.name, centerX, centerY + radius + 11 / camera.zoom, cell * 1.8);
+      const nameOffset = bodyMode ? bodyRect.height / 2 : radius;
+      context.fillText(token.name, centerX, centerY + nameOffset + 11 / camera.zoom, cell * 1.8);
     }
   }
 
-  const visionMask = getVisionMask();
-  if (visionMask) {
-    context.save();
-    context.imageSmoothingEnabled = false;
-    context.drawImage(visionMask, 0, 0, worldSize, worldSize);
-    context.restore();
+  context.setTransform(ratio, 0, 0, ratio, 0, 0);
+  if (!isMaster) {
+    const darkness = buildDarknessOverlay(width, height, ratio);
+    if (darkness) context.drawImage(darkness, 0, 0, width, height);
+    const fogOverlay = getFogOverlay();
+    if (fogOverlay) {
+      context.save();
+      context.imageSmoothingEnabled = false;
+      context.drawImage(fogOverlay, camera.x, camera.y, worldSize * camera.zoom, worldSize * camera.zoom);
+      context.restore();
+    }
+  } else {
+    for (const token of roomState?.tokens || []) {
+      if (token.lantern === true) drawLanternCone(context, token);
+    }
+    const fogPreview = getMasterFogPreview();
+    if (fogPreview) {
+      context.save();
+      context.imageSmoothingEnabled = false;
+      context.drawImage(fogPreview, camera.x, camera.y, worldSize * camera.zoom, worldSize * camera.zoom);
+      context.restore();
+    }
   }
 }
 
-function getVisionMask() {
-  if (!roomState || !visionTools) return null;
-  const isMaster = roomState.mestre?.memberId === roomState.meuMemberId;
-  const fogEnabled = roomState.fog?.enabled === true;
-  const mistEnabled = roomState.mistEnabled === true;
-  if (isMaster || (!fogEnabled && !mistEnabled)) return null;
-  if (visionMaskState === roomState && visionMaskCanvas) return visionMaskCanvas;
+function tokenRotation(token) {
+  return rotationPreviews.has(token.id) ? rotationPreviews.get(token.id) : (token.rotation || 0);
+}
+
+function pushPosition(token) {
+  const animation = pushAnimations.get(token.id);
+  if (!animation) return null;
+  const t = Math.min(1, (performance.now() - animation.startedAt) / 220);
+  if (t >= 1) {
+    pushAnimations.delete(token.id);
+    return null;
+  }
+  const eased = t * t * (3 - 2 * t);
+  return {
+    x: animation.from.x + (animation.to.x - animation.from.x) * eased,
+    y: animation.from.y + (animation.to.y - animation.from.y) * eased,
+  };
+}
+
+function hexToRgb(value) {
+  const match = /^#([0-9a-f]{6})$/iu.exec(value || '');
+  if (!match) return [0, 0, 0];
+  const number = Number.parseInt(match[1], 16);
+  return [(number >> 16) & 255, (number >> 8) & 255, number & 255];
+}
+
+function isMasterView() {
+  return Boolean(roomState && roomState.mestre?.memberId === roomState.meuMemberId);
+}
+
+function lanternLights() {
+  return (roomState?.tokens || []).filter((token) => token.lantern === true).map((token) => ({
+    ownerId: token.ownerId,
+    x: token.x,
+    y: token.y,
+    radius: token.lanternRadius ?? 3,
+    angle: token.lanternAngle ?? 360,
+    rotation: tokenRotation(token),
+  }));
+}
+
+function ownLanternLights() {
+  if (!roomState) return [];
+  return lanternLights().filter((light) => light.ownerId === roomState.meuMemberId);
+}
+
+function ownLanternOn() {
+  return ownLanternLights().length > 0;
+}
+
+function drawMist(context, worldSize, lightTheme) {
+  if (roomState?.mistEnabled !== true) return;
+  // A lit lantern clears the atmospheric mist for that viewer only.
+  if (!isMasterView() && ownLanternOn()) return;
+  const opacity = roomState.mistOpacity ?? 0.3;
+  if (!(opacity > 0)) return;
+  context.save();
+  context.globalAlpha = opacity;
+  context.fillStyle = lightTheme ? '#f3efe6' : '#9aa6bd';
+  context.fillRect(0, 0, worldSize, worldSize);
+  context.restore();
+}
+
+// Adds a lantern's circular sector in screen coordinates. 0 degrees points
+// up/north and rotation grows clockwise, matching the token rotation.
+function addConePath(context, light) {
+  const cell = boardCamera.CELL_SIZE;
+  const center = boardCamera.worldToScreen({ x: (light.x + .5) * cell, y: (light.y + .5) * cell }, camera);
+  const radius = light.radius * cell * camera.zoom;
+  const aperture = light.angle * Math.PI / 180;
+  const facing = (light.rotation - 90) * Math.PI / 180;
+  if (aperture >= Math.PI * 2) {
+    context.moveTo(center.x + radius, center.y);
+    context.arc(center.x, center.y, radius, 0, Math.PI * 2);
+  } else {
+    context.moveTo(center.x, center.y);
+    context.arc(center.x, center.y, radius, facing - aperture / 2, facing + aperture / 2);
+    context.closePath();
+  }
+}
+
+function drawLanternCone(context, token) {
+  const light = {
+    x: token.x,
+    y: token.y,
+    radius: token.lanternRadius ?? 3,
+    angle: token.lanternAngle ?? 360,
+    rotation: tokenRotation(token),
+  };
+  context.save();
+  context.beginPath();
+  addConePath(context, light);
+  context.fillStyle = 'rgba(255, 209, 128, 0.12)';
+  context.fill();
+  context.strokeStyle = 'rgba(255, 209, 128, 0.38)';
+  context.lineWidth = 1 / camera.zoom;
+  context.stroke();
+  context.restore();
+}
+
+function wallToolValue() {
+  return byId('wall-tool')?.value || 'none';
+}
+
+function toCellPoint(point) {
+  return { x: point.x / boardCamera.CELL_SIZE, y: point.y / boardCamera.CELL_SIZE };
+}
+
+function clampCellPoint(point) {
+  const max = wallTools?.MAX_COORD || 201;
+  return { x: Math.max(0, Math.min(max, point.x)), y: Math.max(0, Math.min(max, point.y)) };
+}
+
+function nearestWall(point, { doorsOnly = false, maxDistance = 0.5 } = {}) {
+  let best = null;
+  let bestDistance = maxDistance;
+  for (const wall of roomState?.walls || []) {
+    if (doorsOnly && wall.kind !== 'porta') continue;
+    const distance = wallTools.pointSegmentDistance(point, { x: wall.x1, y: wall.y1 }, { x: wall.x2, y: wall.y2 });
+    if (distance <= bestDistance) { best = wall; bestDistance = distance; }
+  }
+  return best;
+}
+
+function updateWallControls() {
+  const wall = (roomState?.walls || []).find((item) => item.id === selectedWallId) || null;
+  byId('wall-delete').disabled = !wall;
+  byId('door-toggle').disabled = !wall || wall.kind !== 'porta';
+  byId('walls-undo').disabled = !roomState?.canUndo;
+  byId('walls-redo').disabled = !roomState?.canRedo;
+  const doorControls = !wall || wall.kind !== 'porta';
+  for (const id of ['door-hinge', 'door-direction', 'door-angle']) byId(id).disabled = doorControls;
+  if (wall?.kind === 'porta') {
+    syncField('door-hinge', 'value', wall.hinge || 'start');
+    syncField('door-direction', 'value', String(wall.openDirection ?? 1));
+    syncField('door-angle', 'value', String(wall.openAngle ?? 90));
+    byId('door-angle-value').textContent = `${wall.openAngle ?? 90}°`;
+  }
+  byId('wall-selection-info').textContent = wall
+    ? `${wall.kind === 'porta' ? 'Porta' : 'Parede'} selecionada · espessura ${wall.thickness.toFixed(2)}${wall.kind === 'porta' ? ` · ${wall.open ? 'aberta' : 'fechada'}` : ''}`
+    : 'Arraste no mapa para desenhar. Paredes e portas são invisíveis aos jogadores.';
+}
+
+function doorAngle(wall, now = performance.now()) {
+  if (!wall || wall.kind !== 'porta') return 0;
+  const target = wall.open ? (wall.openAngle ?? 90) : 0;
+  const animation = doorAnimations.get(wall.id);
+  if (!animation) return target;
+  const duration = wallTools.DOOR_DURATION || 260;
+  const t = Math.min(1, (now - animation.startedAt) / duration);
+  const eased = t * t * (3 - 2 * t);
+  if (t >= 1) doorAnimations.delete(wall.id);
+  return animation.from + (animation.to - animation.from) * eased;
+}
+
+function drawWalls(context, cell) {
+  if (!roomState) return;
+  const master = isMasterView();
+  const editing = master && wallToolValue() !== 'none';
+  const showDoors = master || roomState.doorsInteractive === true;
+  for (const wall of roomState.walls || []) {
+    const isDoor = wall.kind === 'porta';
+    if (isDoor ? !showDoors : !editing) continue;
+    const selected = wall.id === selectedWallId;
+    context.save();
+    if (isDoor) {
+      context.beginPath();
+      context.moveTo(wall.x1 * cell, wall.y1 * cell);
+      context.lineTo(wall.x2 * cell, wall.y2 * cell);
+      context.lineWidth = Math.max(1 / camera.zoom, 1);
+      context.strokeStyle = selected ? 'rgba(255,244,212,.8)' : 'rgba(165,160,179,.4)';
+      context.setLineDash([4 / camera.zoom, 4 / camera.zoom]);
+      context.stroke();
+      const leaf = wallTools.doorLeaf(wall, doorAngle(wall));
+      if (leaf) {
+        context.beginPath();
+        context.moveTo(leaf.x1 * cell, leaf.y1 * cell);
+        context.lineTo(leaf.x2 * cell, leaf.y2 * cell);
+        context.lineCap = 'round';
+        context.setLineDash([]);
+        context.lineWidth = Math.max(wall.thickness * cell, 2 / camera.zoom);
+        context.strokeStyle = wall.id === hoveredDoorId
+          ? 'rgba(255, 244, 212, .95)'
+          : wall.open ? 'rgba(117, 206, 158, .9)' : 'rgba(236, 129, 124, .9)';
+        if (wall.id === hoveredDoorId) {
+          context.shadowColor = 'rgba(255, 244, 212, .8)';
+          context.shadowBlur = 6 / camera.zoom;
+        }
+        context.stroke();
+      }
+    } else {
+      context.beginPath();
+      context.moveTo(wall.x1 * cell, wall.y1 * cell);
+      context.lineTo(wall.x2 * cell, wall.y2 * cell);
+      context.lineCap = 'round';
+      context.lineWidth = Math.max(wall.thickness * cell, 2 / camera.zoom);
+      context.strokeStyle = selected ? '#fff4d4' : 'rgba(215, 169, 91, .8)';
+      context.stroke();
+    }
+    context.restore();
+  }
+  if (wallDraft) {
+    context.save();
+    context.beginPath();
+    context.moveTo(wallDraft.start.x * cell, wallDraft.start.y * cell);
+    context.lineTo(wallDraft.current.x * cell, wallDraft.current.y * cell);
+    context.lineWidth = Math.max(Number(byId('wall-thickness').value) * cell, 2 / camera.zoom);
+    context.strokeStyle = wallDraft.kind === 'porta' ? 'rgba(117, 206, 158, .9)' : 'rgba(215, 169, 91, .9)';
+    context.setLineDash([6 / camera.zoom, 4 / camera.zoom]);
+    context.stroke();
+    context.restore();
+  }
+  const selected = master && selectedWallId ? (roomState.walls || []).find((item) => item.id === selectedWallId) : null;
+  if (selected) {
+    const dragging = wallHandleDrag?.id === selected.id;
+    const preview = dragging ? {
+      ...selected,
+      ...(wallHandleDrag.end === 'start'
+        ? { x1: wallHandleDrag.current.x, y1: wallHandleDrag.current.y }
+        : { x2: wallHandleDrag.current.x, y2: wallHandleDrag.current.y }),
+    } : selected;
+    if (dragging) {
+      context.save();
+      context.beginPath();
+      context.moveTo(preview.x1 * cell, preview.y1 * cell);
+      context.lineTo(preview.x2 * cell, preview.y2 * cell);
+      context.lineWidth = Math.max(preview.thickness * cell, 2 / camera.zoom);
+      context.strokeStyle = 'rgba(255, 244, 212, .9)';
+      context.setLineDash([5 / camera.zoom, 4 / camera.zoom]);
+      context.stroke();
+      context.restore();
+    }
+    const handleSize = 7 / camera.zoom;
+    for (const point of [{ x: preview.x1, y: preview.y1 }, { x: preview.x2, y: preview.y2 }]) {
+      context.save();
+      context.fillStyle = 'rgba(255, 244, 212, .95)';
+      context.strokeStyle = 'rgba(20, 16, 23, .9)';
+      context.lineWidth = 1 / camera.zoom;
+      context.fillRect(point.x * cell - handleSize / 2, point.y * cell - handleSize / 2, handleSize, handleSize);
+      context.strokeRect(point.x * cell - handleSize / 2, point.y * cell - handleSize / 2, handleSize, handleSize);
+      context.restore();
+    }
+  }
+}
+
+async function finishWallDraft() {
+  const draft = wallDraft;
+  wallDraft = null;
+  if (!draft) return;
+  const start = clampCellPoint(draft.start);
+  const end = clampCellPoint(draft.current);
+  if (Math.hypot(end.x - start.x, end.y - start.y) < 0.15) { queueDraw(); return; }
+  try {
+    const result = await emitAck('paredes:adicionar', {
+      kind: draft.kind,
+      x1: start.x, y1: start.y, x2: end.x, y2: end.y,
+      thickness: Number(byId('wall-thickness').value),
+    });
+    selectedWallId = result.wallId;
+    polylineAnchor = byId('wall-polyline').checked ? end : null;
+    updateWallControls();
+  } catch (error) { notify(error.message, true); }
+  queueDraw();
+}
+
+async function toggleDoor(wall) {
+  try {
+    await emitAck('porta:estado', { id: wall.id, open: wall.open !== true });
+    selectedWallId = wall.id;
+    updateWallControls();
+  } catch (error) { notify(error.message, true); }
+}
+
+function doorUnderPoint(point) {
+  if (!roomState) return null;
+  const cell = toCellPoint(pointerWorld(point));
+  let best = null;
+  let bestDistance = 0.5;
+  for (const wall of roomState.walls || []) {
+    if (wall.kind !== 'porta') continue;
+    const leaf = wallTools.doorLeaf(wall, doorAngle(wall));
+    const segments = [{ x1: wall.x1, y1: wall.y1, x2: wall.x2, y2: wall.y2 }];
+    if (leaf) segments.push(leaf);
+    for (const segment of segments) {
+      const distance = wallTools.pointSegmentDistance(cell,
+        { x: segment.x1, y: segment.y1 }, { x: segment.x2, y: segment.y2 });
+      if (distance <= bestDistance) {
+        best = wall;
+        bestDistance = distance;
+      }
+    }
+  }
+  return best;
+}
+
+function doorPermission(door) {
+  if (!door) return { allowed: false, reason: '' };
+  if (isMasterView() || roomState?.doorsInteractive === true) return { allowed: true, reason: '' };
+  return { allowed: false, reason: 'O Mestre não liberou a interação com portas.' };
+}
+
+function doorSweepBlocked(door) {
+  if (!roomState || door.kind !== 'porta' || door.open !== true) return false;
+  const now = Date.now();
+  for (const token of roomState.tokens) {
+    if (wallTools.doorSweepHitsToken(door, now, { x: token.x + 0.5, y: token.y + 0.5 }, token.size)) return true;
+  }
+  return false;
+}
+
+function updateDoorHover(point) {
+  const door = doorUnderPoint(point);
+  const previousDoorId = hoveredDoorId;
+  hoveredDoorId = door?.id || null;
+  if (hoveredDoorId !== previousDoorId) queueDraw();
+  const tooltip = byId('door-tooltip');
+  if (!door) {
+    tooltip.hidden = true;
+    byId('board').style.cursor = '';
+    return;
+  }
+  const permission = doorPermission(door);
+  const blocked = doorSweepBlocked(door);
+  tooltip.textContent = !permission.allowed
+    ? `Porta ${door.open ? 'aberta' : 'fechada'} · ${permission.reason}`
+    : blocked
+      ? 'Porta aberta · há um token na trajetória, não é possível fechar'
+      : door.open ? 'Porta aberta · duplo clique para fechar' : 'Porta fechada · duplo clique para abrir';
+  const board = byId('board');
+  tooltip.style.left = `${Math.min(point.x + 14, Math.max(0, board.clientWidth - 230))}px`;
+  tooltip.style.top = `${Math.min(point.y + 14, Math.max(0, board.clientHeight - 44))}px`;
+  tooltip.hidden = false;
+  board.style.cursor = permission.allowed && !blocked ? 'pointer' : 'not-allowed';
+}
+
+function interactWithDoor(door, source) {
+  if (!door) return;
+  const permission = doorPermission(door);
+  if (!permission.allowed) {
+    if (source === 'dblclick') notify(permission.reason, true);
+    return;
+  }
+  if (doorSweepBlocked(door)) {
+    notify('Não é possível fechar: há um token na trajetória da porta.', true);
+    return;
+  }
+  const now = Date.now();
+  if (lastDoorAction && lastDoorAction.id === door.id && now - lastDoorAction.at < 250) return;
+  lastDoorAction = { id: door.id, at: now };
+  void toggleDoor(door);
+}
+
+// Screen-space darkness. Ambient night dims everything; an own lantern carves
+// its real cone out of the darkness instead of a quantized cell mask.
+function buildDarknessOverlay(width, height, ratio) {
+  if (!roomState) return null;
+  const ambientDark = Math.max(0, Math.min(1, 1 - (roomState.ambient?.level ?? 1))) * 0.9;
+  const lights = ownLanternLights();
+  const lanternOn = lights.length > 0;
+  const outsideAlpha = Math.max(ambientDark, lanternOn ? 0.88 : 0);
+  if (outsideAlpha <= 0.001) return null;
+  const pixelWidth = Math.round(width * ratio);
+  const pixelHeight = Math.round(height * ratio);
+  if (!darknessCanvas) darknessCanvas = document.createElement('canvas');
+  if (darknessCanvas.width !== pixelWidth || darknessCanvas.height !== pixelHeight) {
+    darknessCanvas.width = pixelWidth;
+    darknessCanvas.height = pixelHeight;
+  }
+  const context = darknessCanvas.getContext('2d');
+  context.setTransform(1, 0, 0, 1, 0, 0);
+  context.globalCompositeOperation = 'source-over';
+  context.globalAlpha = 1;
+  context.clearRect(0, 0, pixelWidth, pixelHeight);
+  context.setTransform(ratio, 0, 0, ratio, 0, 0);
+  context.fillStyle = `rgba(3, 4, 8, ${outsideAlpha.toFixed(3)})`;
+  context.fillRect(0, 0, width, height);
+
+  context.globalCompositeOperation = 'destination-out';
+  const insideAlpha = lanternOn ? ambientDark * 0.25 : ambientDark;
+  const erase = lanternOn ? Math.max(0, 1 - insideAlpha / outsideAlpha) : 0;
+  if (lanternOn && erase > 0) {
+    context.globalAlpha = erase;
+    context.beginPath();
+    for (const light of lights) addConePath(context, light);
+    context.fill();
+  }
+  // Keep each own token readable even at night or with a narrow cone.
+  context.globalAlpha = 1;
+  const cell = boardCamera.CELL_SIZE;
+  for (const token of roomState.tokens) {
+    if (token.ownerId !== roomState.meuMemberId) continue;
+    const center = boardCamera.worldToScreen({ x: (token.x + .5) * cell, y: (token.y + .5) * cell }, camera);
+    context.beginPath();
+    context.arc(center.x, center.y, Math.max(6, 0.42 * (token.size || 1) * cell * camera.zoom), 0, Math.PI * 2);
+    context.fill();
+  }
+  context.globalCompositeOperation = 'source-over';
+  return darknessCanvas;
+}
+
+function createMaskCanvas(pixelForIndex) {
   const canvas = document.createElement('canvas');
   canvas.width = visionTools.GRID_SIDE;
   canvas.height = visionTools.GRID_SIDE;
   const context = canvas.getContext('2d', { willReadFrequently: true });
   const imageData = context.createImageData(visionTools.GRID_SIDE, visionTools.GRID_SIDE);
-  const lights = roomState.tokens.filter((token) => token.lantern === true).map((token) => ({
-    ownerId: token.ownerId, x: token.x, y: token.y, radius: 3,
-  }));
-  const visibility = visionTools.buildVisibilityGrid({
-    fogEnabled, mistEnabled, fogMask: roomState.fog?.revealedMask,
-    role: 'jogador', memberId: roomState.meuMemberId, lights,
-  });
-  for (let y = 0; y < visionTools.GRID_SIDE; y += 1) {
-    for (let x = 0; x < visionTools.GRID_SIDE; x += 1) {
-      const index = y * visionTools.GRID_SIDE + x;
-      const offset = index * 4;
-      imageData.data[offset] = 8;
-      imageData.data[offset + 1] = 9;
-      imageData.data[offset + 2] = 14;
-      imageData.data[offset + 3] = visibility[index] ? 0 : 255;
-    }
+  for (let index = 0; index < visionTools.CELL_COUNT; index += 1) {
+    const pixel = pixelForIndex(index);
+    if (!pixel) continue;
+    const offset = index * 4;
+    imageData.data[offset] = pixel[0];
+    imageData.data[offset + 1] = pixel[1];
+    imageData.data[offset + 2] = pixel[2];
+    imageData.data[offset + 3] = pixel[3];
   }
   context.putImageData(imageData, 0, 0);
-  visionMaskState = roomState;
-  visionMaskCanvas = canvas;
   return canvas;
+}
+
+function getFogOverlay() {
+  if (!roomState || !visionTools || roomState.fog?.enabled !== true) return null;
+  const fogColor = roomState.fog.color || '#000000';
+  const fogOpacity = roomState.fog.opacity ?? 1;
+  const key = [roomState.id, fogColor, fogOpacity, roomState.fog.hiddenMask].join('|');
+  if (fogOverlayKey === key && fogOverlayCanvas) return fogOverlayCanvas;
+  const bits = visionTools.decodeFogMask(roomState.fog.hiddenMask);
+  const [red, green, blue] = hexToRgb(fogColor);
+  const alpha = Math.round(Math.max(0, Math.min(1, fogOpacity)) * 255);
+  fogOverlayCanvas = createMaskCanvas((index) => (
+    bits[index >> 3] & (1 << (index & 7)) ? [red, green, blue, alpha] : null
+  ));
+  fogOverlayKey = key;
+  return fogOverlayCanvas;
+}
+
+function getMasterFogPreview() {
+  if (!roomState || !visionTools || roomState.fog?.enabled !== true) return null;
+  const fogColor = roomState.fog.color || '#000000';
+  const fogOpacity = roomState.fog.opacity ?? 1;
+  const key = [roomState.id, fogColor, fogOpacity, roomState.fog.hiddenMask].join('|');
+  if (masterFogKey === key && masterFogCanvas) return masterFogCanvas;
+  const bits = visionTools.decodeFogMask(roomState.fog.hiddenMask);
+  const [red, green, blue] = hexToRgb(fogColor);
+  const alpha = Math.round(Math.max(0, Math.min(1, fogOpacity)) * 255 * 0.4);
+  masterFogCanvas = createMaskCanvas((index) => (
+    bits[index >> 3] & (1 << (index & 7)) ? [red, green, blue, alpha] : null
+  ));
+  masterFogKey = key;
+  return masterFogCanvas;
 }
 
 function getTokenImage(token) {
@@ -694,6 +1223,49 @@ function getTokenImage(token) {
   return cached.image.complete && cached.image.naturalWidth ? cached.image : null;
 }
 
+// Trims only fully transparent margins of body art (alpha <= 8), so no visible
+// pixel is ever cut. Scans a reduced copy and maps the box back to the source.
+function getImageVisibleBounds(src, image) {
+  const cached = tokenImageBounds.get(src);
+  if (cached) return cached;
+  const naturalWidth = image.naturalWidth;
+  const naturalHeight = image.naturalHeight;
+  const full = { sx: 0, sy: 0, sw: naturalWidth, sh: naturalHeight };
+  const scale = Math.min(1, 512 / Math.max(naturalWidth, naturalHeight));
+  const width = Math.max(1, Math.round(naturalWidth * scale));
+  const height = Math.max(1, Math.round(naturalHeight * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext('2d', { willReadFrequently: true });
+  context.drawImage(image, 0, 0, width, height);
+  const data = context.getImageData(0, 0, width, height).data;
+  let minX = width;
+  let minY = height;
+  let maxX = -1;
+  let maxY = -1;
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      if (data[(y * width + x) * 4 + 3] <= 8) continue;
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
+    }
+  }
+  let bounds = full;
+  if (maxX >= 0) {
+    const sx = Math.floor(minX / scale);
+    const sy = Math.floor(minY / scale);
+    const ex = Math.min(naturalWidth, Math.ceil((maxX + 1) / scale));
+    const ey = Math.min(naturalHeight, Math.ceil((maxY + 1) / scale));
+    bounds = { sx, sy, sw: Math.max(1, ex - sx), sh: Math.max(1, ey - sy) };
+  }
+  if (tokenImageBounds.size >= 100) tokenImageBounds.delete(tokenImageBounds.keys().next().value);
+  tokenImageBounds.set(src, bounds);
+  return bounds;
+}
+
 function canvasPoint(event) {
   const bounds = byId('board').getBoundingClientRect();
   return { x: event.clientX - bounds.left, y: event.clientY - bounds.top };
@@ -703,6 +1275,28 @@ function pointerWorld(point) {
   return boardCamera.screenToWorld(point, camera);
 }
 
+function flushFogQueue() {
+  if (fogFlushTimer !== null) clearTimeout(fogFlushTimer);
+  fogFlushTimer = null;
+  if (!fogQueue.length || !socket.connected) return;
+  const batch = fogQueue.splice(0, 32);
+  const hidden = batch[0].hidden;
+  const cells = batch.filter((cell) => cell.hidden === hidden).map(({ x, y }) => ({ x, y }));
+  const rest = batch.filter((cell) => cell.hidden !== hidden);
+  if (rest.length) fogQueue.unshift(...rest);
+  socket.emit('visao:fog:pintar', { cells, hidden }, (result) => {
+    if (result && !result.ok) notify(result.error || 'Não foi possível alterar o Fog of War.', true);
+  });
+  if (fogQueue.length) fogFlushTimer = window.setTimeout(flushFogQueue, 100);
+}
+
+function queueFogCells(cells, hidden) {
+  if (!cells.length) return;
+  for (const cell of cells) fogQueue.push({ ...cell, hidden });
+  if (fogQueue.length >= 32) flushFogQueue();
+  else if (fogFlushTimer === null) fogFlushTimer = window.setTimeout(flushFogQueue, 100);
+}
+
 function paintFogAt(point) {
   if (!roomState || roomState.mestre?.memberId !== roomState.meuMemberId || interaction?.type !== 'fog-paint') return;
   const brush = byId('fog-brush').value;
@@ -710,13 +1304,14 @@ function paintFogAt(point) {
   const world = pointerWorld(point);
   const x = Math.floor(world.x / boardCamera.CELL_SIZE);
   const y = Math.floor(world.y / boardCamera.CELL_SIZE);
-  if (x < 0 || y < 0 || x > boardCamera.MAX_CELL || y > boardCamera.MAX_CELL) return;
-  const cell = `${x}:${y}`;
-  if (interaction.lastCell === cell) return;
-  interaction.lastCell = cell;
-  socket.emit('visao:fog:pintar', { x, y, revealed: brush === 'reveal' }, (result) => {
-    if (result && !result.ok) notify(result.error || 'Não foi possível alterar o Fog of War.', true);
-  });
+  if (x < 0 || y < 0 || x > boardCamera.MAX_CELL || y > boardCamera.MAX_CELL) {
+    interaction.lastCell = null;
+    return;
+  }
+  if (interaction.lastCell?.x === x && interaction.lastCell?.y === y) return;
+  const cells = interaction.lastCell ? visionTools.lineCells(interaction.lastCell, { x, y }).slice(1) : [{ x, y }];
+  interaction.lastCell = { x, y };
+  queueFogCells(cells, brush === 'hide');
 }
 
 function tokenAt(point) {
@@ -725,11 +1320,17 @@ function tokenAt(point) {
     if (!tokenVisibleToMe(token)) return false;
     const dx = world.x - (token.x + .5) * boardCamera.CELL_SIZE;
     const dy = world.y - (token.y + .5) * boardCamera.CELL_SIZE;
-    const radians = -(token.rotation || 0) * Math.PI / 180;
+    const radians = -tokenRotation(token) * Math.PI / 180;
     const rotatedX = dx * Math.cos(radians) - dy * Math.sin(radians);
     const rotatedY = dx * Math.sin(radians) + dy * Math.cos(radians);
     const localX = token.flipX ? -rotatedX : rotatedX;
     if (token.renderMode === 'body' && token.image) {
+      const bodyImage = getTokenImage(token);
+      if (bodyImage) {
+        const bounds = getImageVisibleBounds(token.image, bodyImage);
+        return tokenRenderTools.bodyHitTest(bounds.sw, bounds.sh,
+          boardCamera.CELL_SIZE * (token.size || 1), localX, rotatedY);
+      }
       const half = boardCamera.CELL_SIZE * (token.size || 1) / 2;
       return Math.abs(localX) <= half && Math.abs(rotatedY) <= half;
     }
@@ -742,18 +1343,18 @@ function tokenVisibleToMe(token) {
   if (!roomState || roomState.mestre?.memberId === roomState.meuMemberId) return true;
   return visionTools.isCellVisible({
     fogEnabled: roomState.fog?.enabled === true,
-    mistEnabled: roomState.mistEnabled === true,
-    fogMask: roomState.fog?.revealedMask,
+    hiddenMask: roomState.fog?.hiddenMask,
     role: 'jogador',
     memberId: roomState.meuMemberId,
-    lights: roomState.tokens.filter((item) => item.lantern === true)
-      .map((item) => ({ ownerId: item.ownerId, x: item.x, y: item.y, radius: 3 })),
-  }, Math.floor(token.x), Math.floor(token.y));
+    lights: lanternLights(),
+  }, Math.floor(token.x + 0.5), Math.floor(token.y + 0.5));
 }
 
 function updateTokenControls(token, syncFields = false) {
-  const canEdit = Boolean(token && ownedByMe(token));
+  const isMaster = roomState?.mestre?.memberId === roomState?.meuMemberId;
+  const canEdit = Boolean(token && ownedByMe(token) && (isMaster || !token.locked));
   byId('token-update').disabled = !canEdit;
+  byId('toggle-lantern').disabled = !canEdit;
   byId('token-image-button').disabled = !canEdit;
   byId('remove-token').disabled = !canEdit;
   byId('token-properties').style.opacity = canEdit ? '1' : '.55';
@@ -776,6 +1377,11 @@ function updateTokenControls(token, syncFields = false) {
     byId('token-locked').checked = token.locked === true;
     byId('token-collision').checked = token.collision === true;
     byId('token-lantern').checked = token.lantern === true;
+    byId('token-lantern-radius').value = String(token.lanternRadius ?? 3);
+    byId('token-lantern-radius-value').textContent = `${token.lanternRadius ?? 3} célula${(token.lanternRadius ?? 3) === 1 ? '' : 's'}`;
+    byId('token-lantern-angle').value = String(token.lanternAngle ?? 360);
+    byId('token-lantern-angle-value').textContent = `${token.lanternAngle ?? 360}°`;
+    byId('token-mass').value = String(token.mass ?? 1);
   }
 }
 
@@ -842,13 +1448,16 @@ function sendVoiceSignal(targetMemberId, data) {
 }
 
 function createVoicePeer(memberId) {
-  const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+  const fallbackIce = [{ urls: 'stun:stun.l.google.com:19302' }];
+  const iceServers = Array.isArray(connectionInfo?.iceServers) && connectionInfo.iceServers.length
+    ? connectionInfo.iceServers : fallbackIce;
+  const pc = new RTCPeerConnection({ iceServers });
   const audio = document.createElement('audio');
   audio.autoplay = true;
   audio.playsInline = true;
   audio.dataset.memberId = memberId;
   byId('remote-audio').append(audio);
-  const entry = { pc, audio };
+  const entry = { pc, audio, retryTimer: null };
   voicePeers.set(memberId, entry);
   for (const track of localAudioStream?.getAudioTracks() || []) pc.addTrack(track, localAudioStream);
   pc.onicecandidate = (event) => {
@@ -860,6 +1469,10 @@ function createVoicePeer(memberId) {
     audio.play().catch(() => notify('Toque na página para habilitar a reprodução de áudio.', true));
   };
   pc.onconnectionstatechange = () => {
+    if (pc.connectionState === 'connected' && entry.retryTimer) {
+      clearTimeout(entry.retryTimer);
+      entry.retryTimer = null;
+    }
     if (pc.connectionState === 'failed') {
       closeVoicePeer(memberId);
       if (voiceJoined && roomState?.meuMemberId < memberId) {
@@ -874,6 +1487,7 @@ function createVoicePeer(memberId) {
 function closeVoicePeer(memberId) {
   const entry = voicePeers.get(memberId);
   if (!entry) return;
+  if (entry.retryTimer) clearTimeout(entry.retryTimer);
   entry.pc.onicecandidate = null;
   entry.pc.ontrack = null;
   entry.pc.close();
@@ -890,6 +1504,13 @@ async function sendVoiceOffer(memberId) {
     const offer = await entry.pc.createOffer();
     await entry.pc.setLocalDescription(offer);
     sendVoiceSignal(memberId, { kind: 'description', description: { type: offer.type, sdp: offer.sdp } });
+    if (entry.retryTimer) clearTimeout(entry.retryTimer);
+    entry.retryTimer = window.setTimeout(() => {
+      entry.retryTimer = null;
+      if (!voiceJoined || !roomState?.voiceMembers?.includes(memberId) || entry.pc.signalingState !== 'have-local-offer') return;
+      closeVoicePeer(memberId);
+      if (roomState.meuMemberId < memberId) void sendVoiceOffer(memberId);
+    }, 8000);
   } catch (error) {
     closeVoicePeer(memberId);
     notify(`Não foi possível iniciar a voz: ${error.message}`, true);
@@ -921,6 +1542,10 @@ async function handleVoiceSignal({ fromMemberId, data }) {
       return;
     }
     await entry.pc.setRemoteDescription(data.description);
+    if (data.description.type === 'answer' && entry.retryTimer) {
+      clearTimeout(entry.retryTimer);
+      entry.retryTimer = null;
+    }
     const pending = pendingIceCandidates.get(fromMemberId) || [];
     pendingIceCandidates.delete(fromMemberId);
     for (const candidate of pending) await entry.pc.addIceCandidate(candidate);
@@ -1064,18 +1689,39 @@ function beginTokenDrag(token, point, pointerId) {
 }
 
 function updateTokenDrag(point) {
-  if (interaction?.type !== 'token') return;
+  if (interaction?.type !== 'token' || !dragPosition) return;
   const world = pointerWorld(point);
-  const next = boardCamera.cellPoint({
+  const snap = roomState?.snapToGrid !== false;
+  const desired = boardCamera.cellPoint({
     x: (world.x - interaction.offsetX) / boardCamera.CELL_SIZE - .5,
     y: (world.y - interaction.offsetY) / boardCamera.CELL_SIZE - .5,
-  }, roomState.snapToGrid !== false, interaction.tokenSize);
+  }, snap, interaction.tokenSize);
+  const token = roomState?.tokens.find((item) => item.id === interaction.tokenId);
+  let next = desired;
+  if (token && movementTools) {
+    const canTravel = movementTools.createTravelCheck({
+      size: interaction.tokenSize,
+      collision: true,
+      walls: roomState.walls || [],
+      tokens: roomState.tokens.map((item) => ({ ...item, x: item.x + 0.5, y: item.y + 0.5 })),
+      selfId: token.id,
+      doorAngleFor: (wall) => doorAngle(wall),
+    });
+    const resolved = movementTools.resolveMove({
+      from: { x: dragPosition.x + 0.5, y: dragPosition.y + 0.5 },
+      desired: { x: desired.x + 0.5, y: desired.y + 0.5 },
+      canTravel,
+      snap,
+    });
+    next = { x: resolved.x - 0.5, y: resolved.y - 0.5 };
+  }
   interaction.moved ||= next.x !== dragPosition.x || next.y !== dragPosition.y;
-  dragPosition = { tokenId: interaction.tokenId, ...next };
+  interaction.intent = desired;
+  dragPosition = { tokenId: interaction.tokenId, x: next.x, y: next.y };
   const now = performance.now();
   if (interaction.moved && now - lastMoveSentAt >= 70) {
     lastMoveSentAt = now;
-    socket.emit('token:mover', dragPosition, () => {});
+    socket.emit('token:mover', { ...dragPosition, intentX: desired.x, intentY: desired.y }, () => {});
   }
   queueDraw();
 }
@@ -1085,11 +1731,13 @@ async function finishTokenDrag(cancelled = false) {
   if (!active || active.type !== 'token') return;
   interaction = null;
   byId('board').style.cursor = '';
-  const move = active.moved && !cancelled ? { ...dragPosition } : null;
+  const move = active.moved && !cancelled
+    ? { ...dragPosition, ...(active.intent ? { intentX: active.intent.x, intentY: active.intent.y } : {}) }
+    : null;
   dragPosition = null;
   if (move) {
     try { await emitAck('token:mover', move); }
-    catch (error) { notify(error.message, true); }
+    catch (error) { console.warn('Movimento não confirmado pelo servidor:', error.message); }
   }
   queueDraw();
 }
@@ -1108,7 +1756,49 @@ byId('board').addEventListener('pointerdown', (event) => {
   const hit = tokenAt(point);
   const forcedPan = event.button === 1 || (event.button === 0 && spaceHeld);
   const fogBrush = byId('fog-brush').value;
-  if (roomState.mestre?.memberId === roomState.meuMemberId && fogBrush !== 'none' && event.button === 0) {
+  const isMaster = roomState.mestre?.memberId === roomState.meuMemberId;
+  if (isMaster && selectedWallId && ['none', 'selecionar'].includes(wallToolValue())) {
+    const wall = (roomState.walls || []).find((item) => item.id === selectedWallId);
+    if (wall) {
+      const cell = toCellPoint(pointerWorld(point));
+      const distance = (target) => Math.hypot(cell.x - target.x, cell.y - target.y);
+      const end = distance({ x: wall.x1, y: wall.y1 }) <= 0.4 ? 'start'
+        : distance({ x: wall.x2, y: wall.y2 }) <= 0.4 ? 'end' : null;
+      if (end) {
+        wallHandleDrag = {
+          id: wall.id,
+          end,
+          pointerId: event.pointerId,
+          current: end === 'start' ? { x: wall.x1, y: wall.y1 } : { x: wall.x2, y: wall.y2 },
+        };
+        interaction = { type: 'wall-handle', pointerId: event.pointerId };
+        event.preventDefault();
+        return;
+      }
+    }
+  }
+  if (isMaster && wallToolValue() !== 'none' && event.button === 0) {
+    const cell = toCellPoint(pointerWorld(point));
+    if (wallToolValue() === 'selecionar') {
+      const wall = nearestWall(cell);
+      selectedWallId = wall?.id || null;
+      updateWallControls();
+      queueDraw();
+      event.preventDefault();
+      return;
+    }
+    wallDraft = {
+      kind: wallToolValue(),
+      start: byId('wall-polyline').checked && polylineAnchor ? polylineAnchor : cell,
+      current: cell,
+    };
+    interaction = { type: 'wall-draw', pointerId: event.pointerId };
+    byId('board').style.cursor = 'crosshair';
+    queueDraw();
+    event.preventDefault();
+    return;
+  }
+  if (isMaster && fogBrush !== 'none' && event.button === 0) {
     interaction = { type: 'fog-paint', pointerId: event.pointerId, lastCell: null };
     byId('board').style.cursor = 'crosshair';
     paintFogAt(point);
@@ -1116,13 +1806,13 @@ byId('board').addEventListener('pointerdown', (event) => {
     event.preventDefault();
     return;
   }
+  if (event.pointerType === 'touch') touchStart = { x: point.x, y: point.y, at: Date.now(), pointerId: event.pointerId };
   if (event.pointerType !== 'touch' && forcedPan) {
     interaction = { type: 'pan', pointerId: event.pointerId, lastPoint: point };
     byId('board').style.cursor = 'grabbing';
   } else if (hit) {
     selectedTokenId = hit.id;
     updateTokenControls(hit, true);
-    const isMaster = roomState.mestre?.memberId === roomState.meuMemberId;
     if (ownedByMe(hit) && event.button === 0 && (isMaster || !hit.locked)) beginTokenDrag(hit, point, event.pointerId);
     else interaction = { type: 'blocked', pointerId: event.pointerId };
   } else {
@@ -1137,6 +1827,13 @@ byId('board').addEventListener('pointerdown', (event) => {
 
 byId('board').addEventListener('pointermove', (event) => {
   const point = canvasPoint(event);
+  lastPointerCell = toCellPoint(pointerWorld(point));
+  if (!interaction && roomState && (isMasterView() ? ['none', 'selecionar'].includes(wallToolValue()) : true)) {
+    updateDoorHover(point);
+  } else if (interaction) {
+    hoveredDoorId = null;
+    byId('door-tooltip').hidden = true;
+  }
   if (activePointers.has(event.pointerId)) activePointers.set(event.pointerId, point);
   if (interaction?.type === 'pinch' && interaction.pointerIds.includes(event.pointerId)) {
     const first = activePointers.get(interaction.pointerIds[0]);
@@ -1151,6 +1848,20 @@ byId('board').addEventListener('pointermove', (event) => {
     return;
   }
   if (interaction?.pointerId !== event.pointerId) return;
+  if (interaction.type === 'wall-draw') {
+    if (!wallDraft) return;
+    const cell = toCellPoint(pointerWorld(point));
+    wallDraft.current = byId('wall-ortho').checked ? wallTools.applyOrtho(wallDraft.start, cell) : cell;
+    queueDraw();
+    return;
+  }
+  if (interaction.type === 'wall-handle') {
+    if (wallHandleDrag) {
+      wallHandleDrag.current = toCellPoint(pointerWorld(point));
+      queueDraw();
+    }
+    return;
+  }
   if (interaction.type === 'token') return updateTokenDrag(point);
   if (interaction.type === 'fog-paint') return paintFogAt(point);
   if (interaction.type === 'pan') {
@@ -1163,6 +1874,24 @@ byId('board').addEventListener('pointermove', (event) => {
 
 function endPointer(event, cancelled = false) {
   if (event) activePointers.delete(event.pointerId);
+  if (event?.pointerType === 'touch' && touchStart && touchStart.pointerId === event.pointerId) {
+    const point = canvasPoint(event);
+    const moved = Math.hypot(point.x - touchStart.x, point.y - touchStart.y);
+    const duration = Date.now() - touchStart.at;
+    if (moved < 12 && duration < 350) {
+      const door = doorUnderPoint(point);
+      if (door) {
+        const now = Date.now();
+        if (lastTouchTap && lastTouchTap.doorId === door.id && now - lastTouchTap.at < 400) {
+          lastTouchTap = null;
+          interactWithDoor(door, 'tap');
+        } else {
+          lastTouchTap = { doorId: door.id, at: now };
+        }
+      }
+    }
+    touchStart = null;
+  }
   if (interaction?.type === 'pinch') {
     if (activePointers.size === 1) {
       const [pointerId, point] = activePointers.entries().next().value;
@@ -1173,7 +1902,31 @@ function endPointer(event, cancelled = false) {
   }
   if (interaction?.pointerId !== event?.pointerId) return;
   if (interaction.type === 'token') void finishTokenDrag(cancelled);
-  else {
+  else if (interaction.type === 'wall-draw') {
+    if (cancelled) wallDraft = null;
+    else {
+      if (wallDraft && event) {
+        const cell = toCellPoint(pointerWorld(canvasPoint(event)));
+        wallDraft.current = byId('wall-ortho').checked ? wallTools.applyOrtho(wallDraft.start, cell) : cell;
+      }
+      void finishWallDraft();
+    }
+    interaction = null;
+    byId('board').style.cursor = wallToolValue() === 'none' ? '' : 'crosshair';
+    queueDraw();
+  } else if (interaction.type === 'wall-handle') {
+    const drag = wallHandleDrag;
+    wallHandleDrag = null;
+    interaction = null;
+    if (drag && !cancelled) {
+      const geometry = drag.end === 'start'
+        ? { x1: drag.current.x, y1: drag.current.y }
+        : { x2: drag.current.x, y2: drag.current.y };
+      emitAck('paredes:atualizar', { id: drag.id, ...geometry }).catch((error) => notify(error.message, true));
+    }
+    queueDraw();
+  } else {
+    if (interaction.type === 'fog-paint') flushFogQueue();
     interaction = null;
     byId('board').style.cursor = '';
     queueDraw();
@@ -1182,8 +1935,47 @@ function endPointer(event, cancelled = false) {
 byId('board').addEventListener('pointerup', (event) => endPointer(event));
 byId('board').addEventListener('pointercancel', (event) => endPointer(event, true));
 byId('board').addEventListener('lostpointercapture', (event) => endPointer(event, true));
+byId('board').addEventListener('dblclick', (event) => {
+  if (!roomState) return;
+  if (isMasterView() && !['none', 'selecionar'].includes(wallToolValue())) return;
+  const door = doorUnderPoint(canvasPoint(event));
+  if (!door) return;
+  event.preventDefault();
+  interactWithDoor(door, 'dblclick');
+});
+byId('board').addEventListener('pointerleave', () => {
+  hoveredDoorId = null;
+  byId('door-tooltip').hidden = true;
+  byId('board').style.cursor = '';
+});
+function queueRotationSend(tokenId) {
+  if (rotationSends.has(tokenId)) clearTimeout(rotationSends.get(tokenId));
+  rotationSends.set(tokenId, window.setTimeout(async () => {
+    rotationSends.delete(tokenId);
+    const value = rotationPreviews.get(tokenId);
+    if (value === undefined || !socket.connected) return;
+    try {
+      await emitAck('token:atualizar', { tokenId, rotation: value });
+    } catch (error) {
+      if (rotationPreviews.get(tokenId) === value) rotationPreviews.delete(tokenId);
+      queueDraw();
+      notify(error.message, true);
+    }
+  }, 180));
+}
+
 byId('board').addEventListener('wheel', (event) => {
   event.preventDefault();
+  const selected = roomState?.tokens.find((token) => token.id === selectedTokenId);
+  const isMaster = roomState?.mestre?.memberId === roomState?.meuMemberId;
+  if (selected && ownedByMe(selected) && (isMaster || !selected.locked)) {
+    const step = event.deltaY < 0 ? -5 : 5;
+    const next = ((tokenRotation(selected) + step) % 360 + 360) % 360;
+    rotationPreviews.set(selected.id, Math.round(next * 100) / 100);
+    queueDraw();
+    queueRotationSend(selected.id);
+    return;
+  }
   const factor = Math.exp(-event.deltaY * 0.0015);
   zoomBy(factor, canvasPoint(event));
 }, { passive: false });
@@ -1197,8 +1989,210 @@ window.addEventListener('keydown', (event) => {
   if (byId('table-screen').hidden) return;
   event.preventDefault();
 });
+async function toggleSelectedLantern() {
+  if (!roomState) return;
+  const token = roomState.tokens.find((item) => item.id === selectedTokenId);
+  if (!token || !ownedByMe(token)) return;
+  const isMaster = roomState.mestre?.memberId === roomState.meuMemberId;
+  if (!isMaster && token.locked) return;
+  try { await emitAck('token:atualizar', { tokenId: token.id, lantern: token.lantern !== true }); }
+  catch (error) { notify(error.message, true); }
+}
+
 window.addEventListener('keyup', (event) => { if (event.code === 'Space') spaceHeld = false; });
 window.addEventListener('blur', () => { spaceHeld = false; });
+function isTypingTarget(target) {
+  if (!target) return false;
+  if (target.isContentEditable) return true;
+  if (target.tagName === 'TEXTAREA') return true;
+  if (target.tagName !== 'INPUT') return false;
+  const type = (target.type || 'text').toLowerCase();
+  return ['text', 'search', 'password', 'email', 'number', 'tel', 'url', 'date', 'datetime-local', 'month', 'week', 'time'].includes(type);
+}
+
+function clampMapPoint(point) {
+  return { x: Math.max(0, Math.min(201, point.x)), y: Math.max(0, Math.min(201, point.y)) };
+}
+
+function copySelection() {
+  const wall = (roomState?.walls || []).find((item) => item.id === selectedWallId);
+  if (wall) {
+    clipboard = { type: 'wall', data: { ...wall } };
+    notify(wall.kind === 'porta' ? 'Porta copiada.' : 'Parede copiada.');
+    return true;
+  }
+  const token = roomState?.tokens.find((item) => item.id === selectedTokenId);
+  if (token) {
+    clipboard = { type: 'token', data: { ...token } };
+    notify('Token copiado.');
+    return true;
+  }
+  return false;
+}
+
+async function pasteClipboard() {
+  if (!clipboard) return;
+  try {
+    if (clipboard.type === 'wall') {
+      if (!isMasterView()) return;
+      const source = clipboard.data;
+      const target = lastPointerCell
+        ? clampMapPoint(lastPointerCell)
+        : clampMapPoint({ x: (source.x1 + source.x2) / 2 + 1, y: (source.y1 + source.y2) / 2 + 1 });
+      const dx = target.x - (source.x1 + source.x2) / 2;
+      const dy = target.y - (source.y1 + source.y2) / 2;
+      const result = await emitAck('paredes:adicionar', {
+        kind: source.kind,
+        x1: source.x1 + dx, y1: source.y1 + dy, x2: source.x2 + dx, y2: source.y2 + dy,
+        thickness: source.thickness, open: source.open === true,
+        hinge: source.hinge, openDirection: source.openDirection, openAngle: source.openAngle,
+      });
+      selectedWallId = result.wallId;
+      updateWallControls();
+      notify('Elemento colado.');
+    } else {
+      const source = clipboard.data;
+      const point = lastPointerCell
+        ? clampMapPoint({ x: lastPointerCell.x - 0.5, y: lastPointerCell.y - 0.5 })
+        : clampMapPoint({ x: source.x + 1, y: source.y + 1 });
+      const created = await emitAck('token:add', {
+        name: source.name, color: source.color, size: source.size, x: point.x, y: point.y,
+      });
+      const isMaster = isMasterView();
+      await emitAck('token:atualizar', {
+        tokenId: created.tokenId,
+        renderMode: source.renderMode, rotation: source.rotation, flipX: source.flipX, opacity: source.opacity,
+        showName: source.showName, borderColor: source.borderColor, borderWidth: source.borderWidth,
+        ...(isMaster ? {
+          locked: source.locked, lantern: source.lantern,
+          lanternRadius: source.lanternRadius, lanternAngle: source.lanternAngle,
+        } : {}),
+      }).catch((error) => notify(error.message, true));
+      selectedTokenId = created.tokenId;
+      updateTokenControls(roomState?.tokens.find((token) => token.id === created.tokenId), true);
+      notify('Token colado.');
+    }
+  } catch (error) { notify(error.message, true); }
+}
+
+async function deleteSelection() {
+  const wall = (roomState?.walls || []).find((item) => item.id === selectedWallId);
+  if (wall && isMasterView()) {
+    try {
+      await emitAck('paredes:remover', { id: wall.id });
+      selectedWallId = null;
+      updateWallControls();
+    } catch (error) { notify(error.message, true); }
+    return;
+  }
+  const token = roomState?.tokens.find((item) => item.id === selectedTokenId);
+  if (token && ownedByMe(token)) {
+    try {
+      await emitAck('token:remover', { tokenId: token.id });
+      selectedTokenId = null;
+      updateTokenControls(null);
+    } catch (error) { notify(error.message, true); }
+  }
+}
+
+async function undoEdit() {
+  if (!isMasterView()) return;
+  try { await emitAck('historico:desfazer', {}); } catch (error) { notify(error.message, true); }
+}
+
+async function redoEdit() {
+  if (!isMasterView()) return;
+  try { await emitAck('historico:refazer', {}); } catch (error) { notify(error.message, true); }
+}
+
+function showToolPopup(message) {
+  const popup = byId('tool-popup');
+  if (!popup) return;
+  popup.textContent = message;
+  popup.hidden = false;
+  clearTimeout(showToolPopup.timer);
+  showToolPopup.timer = setTimeout(() => { popup.hidden = true; }, 1800);
+}
+
+function applyToolShortcut(action) {
+  if (action === 'ortho') {
+    const box = byId('wall-ortho');
+    box.checked = !box.checked;
+    box.dispatchEvent(new Event('change', { bubbles: true }));
+    showToolPopup(`Desenho ortogonal: ${box.checked ? 'ATIVADO' : 'DESATIVADO'}`);
+    return;
+  }
+  if (action === 'walls' || action === 'doors') {
+    const select = byId('wall-tool');
+    select.value = action === 'walls' ? 'parede' : 'porta';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    showToolPopup(action === 'walls' ? 'Ferramenta de paredes ativada' : 'Ferramenta de portas ativada');
+    return;
+  }
+  if (action === 'continuous') {
+    const box = byId('wall-polyline');
+    box.checked = !box.checked;
+    box.dispatchEvent(new Event('change', { bubbles: true }));
+    showToolPopup(`Desenho contínuo: ${box.checked ? 'ATIVADO' : 'DESATIVADO'}`);
+  }
+}
+
+window.addEventListener('keydown', (event) => {
+  if (byId('table-screen').hidden) return;
+  if (isTypingTarget(event.target)) return;
+  const action = editorShortcuts?.resolve(event);
+  if (!action) return;
+  if (action === 'escape') {
+    event.preventDefault();
+    polylineAnchor = null;
+    selectedWallId = null;
+    selectedTokenId = null;
+    updateWallControls();
+    updateTokenControls(null);
+    if (interaction?.type === 'wall-draw') {
+      wallDraft = null;
+      interaction = null;
+    }
+    queueDraw();
+    return;
+  }
+  if (action === 'enter') {
+    if (wallDraft || polylineAnchor) {
+      event.preventDefault();
+      wallDraft = null;
+      polylineAnchor = null;
+      interaction = null;
+      byId('board').style.cursor = '';
+      queueDraw();
+    }
+    return;
+  }
+  if (action === 'delete') {
+    event.preventDefault();
+    void deleteSelection();
+    return;
+  }
+  if (action === 'copy') { if (copySelection()) event.preventDefault(); return; }
+  if (action === 'paste') { event.preventDefault(); void pasteClipboard(); return; }
+  if (action === 'undo' || action === 'redo') {
+    event.preventDefault();
+    if (action === 'undo') void undoEdit();
+    else void redoEdit();
+    return;
+  }
+  if (['ortho', 'walls', 'doors', 'continuous'].includes(action)) {
+    if (!isMasterView() || event.repeat) return;
+    event.preventDefault();
+    applyToolShortcut(action);
+  }
+});
+window.addEventListener('keydown', (event) => {
+  if (event.code !== 'KeyL' || event.repeat) return;
+  if (/^(INPUT|TEXTAREA|SELECT|BUTTON)$/u.test(document.activeElement?.tagName || '') || document.activeElement?.isContentEditable) return;
+  if (byId('table-screen').hidden || !roomState) return;
+  event.preventDefault();
+  void toggleSelectedLantern();
+});
 
 byId('join-form').addEventListener('submit', async (event) => {
   event.preventDefault();
@@ -1287,6 +2281,9 @@ byId('token-update').addEventListener('click', async () => {
         locked: byId('token-locked').checked,
         collision: byId('token-collision').checked,
         lantern: byId('token-lantern').checked,
+        lanternRadius: Number(byId('token-lantern-radius').value),
+        lanternAngle: Number(byId('token-lantern-angle').value),
+        mass: Number(byId('token-mass').value),
       } : {}),
     });
     notify('Token atualizado para todos os participantes.');
@@ -1302,13 +2299,32 @@ byId('token-opacity').addEventListener('input', (event) => {
 byId('token-border-width').addEventListener('input', (event) => {
   byId('token-border-width-value').textContent = `${Number(event.target.value)} px`;
 });
+byId('token-lantern-radius').addEventListener('input', (event) => {
+  const value = Number(event.target.value);
+  byId('token-lantern-radius-value').textContent = `${value} célula${value === 1 ? '' : 's'}`;
+});
+byId('token-lantern-angle').addEventListener('input', (event) => {
+  byId('token-lantern-angle-value').textContent = `${Number(event.target.value)}°`;
+});
+byId('token-lantern-radius').addEventListener('change', (event) => {
+  if (!selectedTokenId || !isMasterView()) return;
+  emitAck('token:atualizar', { tokenId: selectedTokenId, lanternRadius: Number(event.target.value) })
+    .catch((error) => notify(error.message, true));
+});
+byId('token-lantern-angle').addEventListener('change', (event) => {
+  if (!selectedTokenId || !isMasterView()) return;
+  emitAck('token:atualizar', { tokenId: selectedTokenId, lanternAngle: Number(event.target.value) })
+    .catch((error) => notify(error.message, true));
+});
 
 async function changeVisionConfig(input, payload, previousValue) {
   input.disabled = true;
   try {
     await emitAck('visao:configurar', payload);
   } catch (error) {
-    input.checked = previousValue;
+    if (input.type === 'checkbox') input.checked = previousValue;
+    else input.value = String(previousValue);
+    syncVisionLabels();
     notify(error.message, true);
   } finally { input.disabled = false; }
 }
@@ -1319,9 +2335,134 @@ byId('fog-enabled').addEventListener('change', (event) => {
 byId('mist-enabled').addEventListener('change', (event) => {
   void changeVisionConfig(event.target, { mistEnabled: event.target.checked }, roomState?.mistEnabled === true);
 });
-byId('fog-brush').addEventListener('change', () => {
-  byId('board').style.cursor = byId('fog-brush').value === 'none' ? '' : 'crosshair';
+byId('fog-color').addEventListener('change', (event) => {
+  void changeVisionConfig(event.target, { fogColor: event.target.value }, roomState?.fog?.color || '#000000');
 });
+byId('fog-opacity').addEventListener('input', syncVisionLabels);
+byId('fog-opacity').addEventListener('change', (event) => {
+  void changeVisionConfig(event.target, { fogOpacity: Number(event.target.value) }, roomState?.fog?.opacity ?? 1);
+});
+byId('mist-opacity').addEventListener('input', syncVisionLabels);
+byId('mist-opacity').addEventListener('change', (event) => {
+  void changeVisionConfig(event.target, { mistOpacity: Number(event.target.value) }, roomState?.mistOpacity ?? 0.3);
+});
+byId('ambient-mode').addEventListener('change', (event) => {
+  void changeVisionConfig(event.target, { ambientMode: event.target.value }, roomState?.ambient?.mode || 'dia');
+});
+byId('ambient-level').addEventListener('input', syncVisionLabels);
+byId('ambient-level').addEventListener('change', (event) => {
+  void changeVisionConfig(event.target, { ambientLevel: Number(event.target.value) }, roomState?.ambient?.level ?? 1);
+});
+byId('clear-fog').addEventListener('click', async () => {
+  try {
+    await emitAck('visao:fog:limpar', {});
+    notify('Fog of War limpo para todos os participantes.');
+  } catch (error) { notify(error.message, true); }
+});
+byId('fog-brush').addEventListener('change', () => {
+  const brush = byId('fog-brush').value;
+  if (brush !== 'none') byId('wall-tool').value = 'none';
+  byId('board').style.cursor = brush === 'none' ? '' : 'crosshair';
+});
+byId('wall-tool').addEventListener('change', () => {
+  const tool = wallToolValue();
+  if (tool !== 'none') byId('fog-brush').value = 'none';
+  polylineAnchor = null;
+  byId('board').style.cursor = tool === 'none' ? '' : 'crosshair';
+  queueDraw();
+});
+byId('wall-polyline').addEventListener('change', (event) => {
+  if (!event.target.checked) polylineAnchor = null;
+});
+byId('wall-thickness').addEventListener('input', (event) => {
+  byId('wall-thickness-value').textContent = Number(event.target.value).toFixed(2);
+});
+byId('wall-thickness').addEventListener('change', async (event) => {
+  if (!selectedWallId) return;
+  try { await emitAck('paredes:atualizar', { id: selectedWallId, thickness: Number(event.target.value) }); }
+  catch (error) { notify(error.message, true); }
+});
+byId('wall-delete').addEventListener('click', async () => {
+  if (!selectedWallId) return;
+  try {
+    await emitAck('paredes:remover', { id: selectedWallId });
+    selectedWallId = null;
+    updateWallControls();
+  } catch (error) { notify(error.message, true); }
+});
+byId('door-toggle').addEventListener('click', () => {
+  const wall = (roomState?.walls || []).find((item) => item.id === selectedWallId);
+  if (wall) void toggleDoor(wall);
+});
+async function updateSelectedDoor(payload) {
+  if (!selectedWallId) return;
+  try { await emitAck('paredes:atualizar', { id: selectedWallId, ...payload }); }
+  catch (error) { notify(error.message, true); }
+}
+byId('door-hinge').addEventListener('change', (event) => { void updateSelectedDoor({ hinge: event.target.value }); });
+byId('door-direction').addEventListener('change', (event) => { void updateSelectedDoor({ openDirection: Number(event.target.value) }); });
+byId('door-angle').addEventListener('input', (event) => {
+  byId('door-angle-value').textContent = `${Number(event.target.value)}°`;
+});
+byId('door-angle').addEventListener('change', (event) => { void updateSelectedDoor({ openAngle: Number(event.target.value) }); });
+byId('walls-undo').addEventListener('click', async () => {
+  try { await emitAck('historico:desfazer', {}); } catch (error) { notify(error.message, true); }
+});
+byId('walls-redo').addEventListener('click', async () => {
+  try { await emitAck('historico:refazer', {}); } catch (error) { notify(error.message, true); }
+});
+byId('doors-interactive').addEventListener('change', async (event) => {
+  try { await emitAck('portas:interativas', { enabled: event.target.checked }); }
+  catch (error) { event.target.checked = !event.target.checked; notify(error.message, true); }
+});
+function buildShortcutsPanel() {
+  const content = byId('shortcuts-content');
+  if (!content || !editorShortcuts) return;
+  content.replaceChildren();
+  for (const category of editorShortcuts.CATEGORIES) {
+    const entries = editorShortcuts.SHORTCUTS.filter((shortcut) => shortcut.category === category);
+    if (!entries.length) continue;
+    const section = document.createElement('section');
+    const heading = document.createElement('h3');
+    heading.textContent = category;
+    const list = document.createElement('dl');
+    for (const entry of entries) {
+      const term = document.createElement('dt');
+      const key = document.createElement('kbd');
+      key.textContent = entry.keys;
+      term.append(key);
+      const description = document.createElement('dd');
+      description.textContent = entry.description;
+      list.append(term, description);
+    }
+    section.append(heading, list);
+    content.append(section);
+  }
+}
+
+function toggleShortcutsPanel(force) {
+  const panel = byId('shortcuts-panel');
+  const show = force === undefined ? panel.hidden : force;
+  panel.hidden = !show;
+  byId('shortcuts-help').setAttribute('aria-expanded', String(show));
+}
+
+buildShortcutsPanel();
+byId('shortcuts-help').addEventListener('click', () => toggleShortcutsPanel());
+byId('shortcuts-close').addEventListener('click', () => toggleShortcutsPanel(false));
+document.addEventListener('pointerdown', (event) => {
+  const panel = byId('shortcuts-panel');
+  if (panel.hidden) return;
+  if (panel.contains(event.target) || byId('shortcuts-help').contains(event.target)) return;
+  toggleShortcutsPanel(false);
+});
+// Capture phase: Escape closes the panel without cancelling the drawing.
+window.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape' || byId('shortcuts-panel').hidden) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  toggleShortcutsPanel(false);
+}, true);
 
 byId('token-image-button').addEventListener('click', () => byId('token-image-file').click());
 byId('token-image-file').addEventListener('change', (event) => {
@@ -1335,7 +2476,13 @@ byId('token-image-file').addEventListener('change', (event) => {
   reader.onload = async () => {
     try {
       await emitAck('token:atualizar', { tokenId: selectedTokenId, image: reader.result });
-      notify('Imagem do token atualizada para todos os participantes.');
+      const probe = new Image();
+      probe.src = reader.result;
+      await probe.decode().catch(() => {});
+      const aspect = probe.naturalWidth / probe.naturalHeight;
+      const hint = aspect && (aspect < 0.8 || aspect > 1.25) && byId('token-render-mode').value === 'circle'
+        ? ' Imagem não quadrada: use Exibição → Corpo inteiro para não cortar.' : '';
+      notify(`Imagem do token atualizada para todos os participantes.${hint}`);
     } catch (error) { notify(error.message, true); }
   };
   reader.readAsDataURL(file);
@@ -1407,8 +2554,8 @@ byId('dice-button-form').addEventListener('submit', async (event) => {
   } catch (error) { notify(error.message, true); }
 });
 
-byId('remove-token').addEventListener('click', async () => {
-  if (!selectedTokenId) return;
+byId('toggle-lantern').addEventListener('click', () => { void toggleSelectedLantern(); });
+byId('remove-token').addEventListener('click', async () => {  if (!selectedTokenId) return;
   try {
     await emitAck('token:remover', { tokenId: selectedTokenId });
     selectedTokenId = null;
@@ -1553,6 +2700,9 @@ socket.on('connect', () => {
 });
 socket.on('disconnect', () => {
   setConnectionBadge('Reconectando', false);
+  fogQueue = [];
+  if (fogFlushTimer !== null) clearTimeout(fogFlushTimer);
+  fogFlushTimer = null;
   if (voiceDesired) stopVoiceMedia();
 });
 socket.on('connect_error', (error) => {
@@ -1561,10 +2711,29 @@ socket.on('connect_error', (error) => {
     scheduleSessionReconnect();
     return;
   }
+  if (error.data?.code === 'SESSION_INVALID') {
+    sessionStorage.removeItem(sessionKey);
+    sessionStorage.removeItem(pendingJoinKey);
+    socket.auth.sessionToken = undefined;
+    voiceDesired = false;
+    stopVoiceMedia();
+    roomState = null;
+    selectedTokenId = null;
+    byId('table-screen').hidden = true;
+    byId('lobby-screen').hidden = false;
+    setConnectionBadge('Sessão expirada', false);
+    notify('Sua sessão expirou (o servidor pode ter reiniciado). Entre novamente.', true);
+    return;
+  }
   setConnectionBadge('Sessão desconectada', false);
   if (error.message) notify(error.message, true);
 });
 socket.on('sala:estado', showTable);
+socket.on('token:empurrado', (payload) => {
+  if (!payload || !payload.tokenId || !payload.from || !payload.to) return;
+  pushAnimations.set(payload.tokenId, { from: payload.from, to: payload.to, startedAt: performance.now() });
+  queueDraw();
+});
 socket.on('voz:sinal', (signal) => { void handleVoiceSignal(signal); });
 socket.on('sala:removido', ({ motivo }, acknowledge) => {
   voiceDesired = false;

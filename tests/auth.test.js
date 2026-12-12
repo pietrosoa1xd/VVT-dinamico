@@ -22,7 +22,11 @@ test('token de sessão inválido ou já ativo não autentica outra conexão', as
   const server = await startTestServer(t);
   const { socket: master, room } = await createMaster(server);
   const { socket: player, result } = await joinRoom(server, room.roomId);
-  await assert.rejects(connect(server, 'not-a-session-token'), /Sessão inválida/);
+  await assert.rejects(connect(server, 'not-a-session-token'), (error) => {
+    assert.match(error.message, /Sessão inválida/);
+    assert.equal(error.data?.code, 'SESSION_INVALID');
+    return true;
+  });
   await assert.rejects(connect(server, result.sessionToken), /já está conectada/);
   master.close();
   player.close();

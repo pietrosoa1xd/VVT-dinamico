@@ -10,6 +10,10 @@
   <script src="/board-camera.js" defer></script>
   <script src="/invite-url.js" defer></script>
   <script src="/vision.js" defer></script>
+  <script src="/walls.js" defer></script>
+  <script src="/movement.js" defer></script>
+  <script src="/editor-shortcuts.js" defer></script>
+  <script src="/token-render.js" defer></script>
   <script src="/renderer.js" defer></script>
 </head>
 <body data-theme="dark">
@@ -76,6 +80,7 @@
           <div><dt>Túnel</dt><dd id="tunnel-status"><span class="status-dot muted"></span> Desativado</dd></div>
         </dl>
         <p class="small-note">O túnel só abre quando o Mestre pedir. A mesa local continua ativa se o serviço externo falhar.</p>
+        <p id="tunnel-help" class="small-note" hidden></p>
       </aside>
     </section>
 
@@ -109,6 +114,7 @@
               </label>
               <button id="add-token" class="tool-button" type="button"><span aria-hidden="true">＋</span> Token</button>
               <button id="token-update" class="tool-button" type="button" disabled><span aria-hidden="true">✓</span> Salvar</button>
+              <button id="toggle-lantern" class="tool-button" type="button" disabled><span aria-hidden="true">◐</span> Lanterna</button>
               <button id="token-image-button" class="tool-button" type="button" disabled><span aria-hidden="true">◉</span> Imagem</button>
               <input id="token-image-file" type="file" accept="image/png,image/jpeg,image/webp" hidden>
               <button id="remove-token" class="tool-button" type="button" disabled><span aria-hidden="true">−</span> Remover</button>
@@ -128,15 +134,48 @@
                     <legend>Controles do Mestre</legend>
                     <label class="token-check"><input id="token-locked" type="checkbox"> Bloqueado</label>
                     <label class="token-check"><input id="token-collision" type="checkbox"> Colisão</label>
-                    <label class="token-check"><input id="token-lantern" type="checkbox"> Lanterna arcaica</label>
+                    <label class="token-check"><input id="token-lantern" type="checkbox"> Lanterna / visão</label>
+                    <label for="token-lantern-radius">Alcance <output id="token-lantern-radius-value">3 células</output><input id="token-lantern-radius" type="range" min="1" max="12" step="1" value="3"></label>
+                    <label for="token-lantern-angle">Ângulo <output id="token-lantern-angle-value">360°</output><input id="token-lantern-angle" type="range" min="30" max="360" step="5" value="360"></label>
+                    <label for="token-mass">Massa <input id="token-mass" type="number" min="0.1" max="10" step="0.1" value="1"></label>
+                    <p class="token-vision-note">A direção da visão acompanha a rotação do token. 360° ilumina em todas as direções.</p>
                   </fieldset>
                 </div>
               </details>
               <fieldset id="vision-admin-controls" class="vision-admin-controls" hidden>
                 <legend>Visão</legend>
                 <label class="token-check"><input id="fog-enabled" type="checkbox"> Fog of War</label>
-                <label class="token-check"><input id="mist-enabled" type="checkbox"> Neblina</label>
+                <label class="token-check"><input id="mist-enabled" type="checkbox"> Neblina ambiente</label>
                 <label for="fog-brush">Pintura<select id="fog-brush"><option value="none">Navegar</option><option value="reveal">Revelar área</option><option value="hide">Esconder área</option></select></label>
+                <label for="fog-color">Cor do Fog <input id="fog-color" type="color" value="#000000"></label>
+                <label for="fog-opacity">Opacidade do Fog <output id="fog-opacity-value">100%</output><input id="fog-opacity" type="range" min="0" max="1" step="0.05" value="1"></label>
+                <label for="mist-opacity">Intensidade da Neblina <output id="mist-opacity-value">30%</output><input id="mist-opacity" type="range" min="0" max="1" step="0.05" value="0.3"></label>
+                <label for="ambient-mode">Iluminação<select id="ambient-mode"><option value="dia">Dia</option><option value="entardecer">Entardecer</option><option value="noite">Noite</option><option value="personalizado">Personalizado</option></select></label>
+                <label for="ambient-level">Intensidade da luz <output id="ambient-level-value">100%</output><input id="ambient-level" type="range" min="0" max="1" step="0.05" value="1"></label>
+                <button id="clear-fog" class="quiet-button" type="button">Limpar Fog</button>
+                <span class="vision-note">Fog oculta apenas as áreas pintadas. A Neblina é só um efeito visual e não bloqueia tokens. A lanterna (tecla L) ilumina um cone e respeita o Fog.</span>
+              </fieldset>
+              <fieldset id="wall-admin-controls" class="vision-admin-controls" hidden>
+                <legend>Paredes e portas</legend>
+                <label for="wall-tool">Ferramenta<select id="wall-tool">
+                  <option value="none">Navegar</option>
+                  <option value="parede">Parede</option>
+                  <option value="porta">Porta</option>
+                  <option value="selecionar">Selecionar</option>
+                </select></label>
+                <label for="wall-thickness">Espessura <output id="wall-thickness-value">0.15</output><input id="wall-thickness" type="range" min="0.05" max="1" step="0.05" value="0.15"></label>
+                <label class="token-check"><input id="wall-polyline" type="checkbox"> Desenho contínuo</label>
+                <label class="token-check"><input id="wall-ortho" type="checkbox"> Ortogonal</label>
+                <button id="shortcuts-help" class="quiet-button" type="button" aria-expanded="false" aria-controls="shortcuts-panel" aria-label="Atalhos do editor">?</button>
+                <button id="wall-delete" class="quiet-button" type="button" disabled>Excluir</button>
+                <button id="door-toggle" class="quiet-button" type="button" disabled>Abrir/Fechar porta</button>
+                <label for="door-hinge">Dobradiça<select id="door-hinge" disabled><option value="start">Início</option><option value="end">Fim</option></select></label>
+                <label for="door-direction">Abre para<select id="door-direction" disabled><option value="1">Lado 1</option><option value="-1">Lado 2</option></select></label>
+                <label for="door-angle">Ângulo <output id="door-angle-value">90°</output><input id="door-angle" type="range" min="30" max="180" step="5" value="90" disabled></label>
+                <button id="walls-undo" class="quiet-button" type="button" disabled>Desfazer</button>
+                <button id="walls-redo" class="quiet-button" type="button" disabled>Refazer</button>
+                <label class="token-check"><input id="doors-interactive" type="checkbox"> Jogadores podem abrir portas</label>
+                <span id="wall-selection-info" class="vision-note">Arraste no mapa para desenhar. Paredes e portas são invisíveis aos jogadores.</span>
               </fieldset>
             </div>
             <div class="map-navigation">
@@ -154,10 +193,17 @@
                 <button id="zoom-reset" class="tool-button" type="button">Centralizar</button>
               </div>
             </div>
-            <span id="map-hint" class="map-hint">Arraste o vazio para navegar · roda do mouse para zoom · Espaço + arraste para mover</span>
+            <span id="map-hint" class="map-hint">Arraste o vazio para navegar · roda do mouse para zoom · token selecionado: roda gira · L liga/desliga a lanterna · Espaço + arraste para mover</span>
           </div>
-          <div class="canvas-wrap"><canvas id="board" tabindex="0" role="img" aria-label="Mapa quadriculado. Arraste áreas vazias para navegar e tokens autorizados para movê-los."></canvas></div>
-          <div class="map-footer"><span>Movimento do mapa é local · tokens sincronizados</span><span id="token-count">0 tokens</span></div>
+          <div class="canvas-wrap"><canvas id="board" tabindex="0" role="img" aria-label="Mapa quadriculado. Arraste áreas vazias para navegar e tokens autorizados para movê-los."></canvas>
+            <div id="tool-popup" class="tool-popup" role="status" aria-live="polite" hidden></div>
+            <div id="door-tooltip" class="door-tooltip" hidden></div>
+            <div id="shortcuts-panel" class="shortcuts-panel" role="dialog" aria-label="Atalhos do editor" hidden>
+              <div class="shortcuts-heading"><h2>Atalhos do editor</h2><button id="shortcuts-close" class="quiet-button" type="button" aria-label="Fechar atalhos">×</button></div>
+              <div id="shortcuts-content" class="shortcuts-content"></div>
+            </div>
+          </div>
+          <div class="map-footer"><span>Movimento do mapa é local · tokens sincronizados</span><span id="vision-hint" class="vision-hint" hidden></span><span id="token-count">0 tokens</span></div>
         </section>
 
         <aside class="chat-panel card">

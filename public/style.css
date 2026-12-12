@@ -133,6 +133,33 @@ input::placeholder { color: var(--faint); }
 .vision-admin-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 0; padding: 4px 8px; border: 1px solid var(--line); border-radius: 8px; }
 .vision-admin-controls[hidden] { display: none; }
 .vision-admin-controls select { min-height: 34px; }
+.vision-admin-controls input[type=range] { width: 110px; accent-color: var(--accent); }
+.vision-admin-controls input[type=color] { width: 28px; height: 27px; padding: 2px; background: var(--surface-raised); border: 1px solid var(--line); border-radius: 7px; }
+.vision-admin-controls .quiet-button { min-height: 30px; }
+.tool-popup {
+  position: absolute; top: 12px; left: 50%; transform: translateX(-50%);
+  padding: 6px 12px; color: var(--text); background: rgb(20 16 23 / 88%);
+  border: 1px solid var(--line); border-radius: 999px; font-size: 10px;
+  pointer-events: none; white-space: nowrap; z-index: 6; box-shadow: 0 8px 20px rgb(0 0 0 / 25%);
+}
+.door-tooltip {
+  position: absolute; max-width: 220px; padding: 4px 8px; color: var(--text);
+  background: rgb(20 16 23 / 92%); border: 1px solid var(--line); border-radius: 7px;
+  font-size: 10px; line-height: 1.35; pointer-events: none; z-index: 6; box-shadow: 0 8px 20px rgb(0 0 0 / 25%);
+}
+.shortcuts-panel {
+  position: absolute; top: 12px; right: 12px; width: min(340px, calc(100% - 24px));
+  max-height: calc(100% - 24px); overflow: auto; padding: 14px; z-index: 7;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow);
+}
+.shortcuts-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.shortcuts-heading h2 { margin: 0; font-size: 13px; }
+.shortcuts-content section { margin-top: 10px; }
+.shortcuts-content h3 { margin: 0 0 5px; color: var(--muted); font-size: 10px; letter-spacing: .08em; text-transform: uppercase; }
+.shortcuts-content dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 10px; margin: 0; }
+.shortcuts-content dt { margin: 0; }
+.shortcuts-content dd { margin: 0; color: var(--muted); font-size: 10px; }
+.shortcuts-content kbd { padding: 1px 6px; color: var(--text); background: var(--surface-raised); border: 1px solid var(--line); border-radius: 5px; font-family: ui-monospace, Consolas, monospace; font-size: 9px; }
 .token-name-control, .color-control, .token-size-control, .movement-control { display: flex; align-items: center; gap: 6px; margin: 0; color: var(--faint); font-size: 10px; white-space: nowrap; }
 .token-name-control input { width: 112px !important; min-height: 34px !important; padding: 0 9px !important; font-size: 11px; }
 .color-control input[type=color] { width: 30px; height: 30px; padding: 2px; background: var(--surface-raised); border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
@@ -144,9 +171,12 @@ input::placeholder { color: var(--faint); }
 .zoom-controls { display: flex; align-items: center; gap: 6px; }
 #zoom-level { min-width: 43px; color: var(--muted); font-size: 10px; text-align: center; }
 .map-hint { overflow: hidden; color: var(--faint); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+.vision-hint { min-width: 0; flex: 1; overflow: hidden; color: var(--accent); font-size: 10px; text-align: center; text-overflow: ellipsis; white-space: nowrap; }
+.vision-note { flex-basis: 100%; color: var(--faint); font-size: 9px; line-height: 1.4; }
+.token-vision-note { flex-basis: 100%; margin: 0; color: var(--faint); font-size: 9px; line-height: 1.4; }
 .canvas-wrap { position: relative; min-height: 320px; flex: 1; overflow: hidden; background: #171923; touch-action: none; }
 #board { display: block; width: 100%; height: 100%; min-height: 320px; touch-action: none; cursor: crosshair; }
-.map-footer { display: flex; min-height: 34px; align-items: center; justify-content: space-between; padding: 0 14px; color: var(--faint); border-top: 1px solid var(--line); font-size: 10px; }
+.map-footer { display: flex; min-height: 34px; align-items: center; justify-content: space-between; gap: 10px; padding: 4px 14px; color: var(--faint); border-top: 1px solid var(--line); font-size: 10px; flex-wrap: wrap; }
 .chat-panel { display: flex; min-height: min(690px, calc(100vh - 230px)); flex-direction: column; overflow: hidden; }
 .members-section { padding: 18px 17px 12px; border-bottom: 1px solid var(--line); }
 .panel-heading { display: flex; align-items: center; justify-content: space-between; }

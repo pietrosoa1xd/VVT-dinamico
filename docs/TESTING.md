@@ -1,5 +1,148 @@
 # Testes
 
+## Rodada de fechamento de portas por duplo clique — 2026-12-12
+
+- Automatizado: `node --test` → **115 testes, 115 aprovados**; `node --check` sem falhas.
+- Navegador Chromium integrado, sessão real de jogador:
+  - Porta fechada: hover indicou interação; clique simples não alterou; duplo clique abriu.
+  - Porta aberta e folha girada: hover sobre a folha (não sobre o vão) mostrou “Porta aberta · duplo clique para fechar”; duplo clique fechou.
+  - Com um token na trajetória da folha: hover mostrou cursor `not-allowed` e “há um token na trajetória”; duplo clique manteve a porta aberta e exibiu o aviso.
+  - Nenhum erro de console.
+- Corrigido durante o teste: o destaque de hover mudava o estado sem redesenhar o Canvas.
+
+## Rodada de portas por duplo clique e impulso entre tokens — 2026-12-12
+
+- Automatizado: `node --test` → **115 testes, 115 aprovados**.
+- `node --check` em todos os arquivos JavaScript: sem falhas.
+- Novos testes: impulso proporcional à velocidade/massa do autor e inverso à massa do alvo, com limite máximo; primeiro contato no caminho; massa restrita ao Mestre e persistida no ACM; token empurrado respeitando parede; movimentos simultâneos continuam sem sobreposição.
+- Navegador Chromium integrado, sessão real de jogador:
+  - Hover sobre a porta fechada: cursor `pointer` e tooltip “Porta fechada · duplo clique para abrir”.
+  - Clique simples: estado da porta inalterado.
+  - Duplo clique: porta abriu; novo hover mostrou “Porta aberta · duplo clique para fechar”.
+  - Impulso: ao arrastar um token contra outro, o atingido foi deslocado de `(103,06, 102,71)` para `(103,91, 102,08)`, sem sobreposição.
+  - Console sem erros.
+- Ainda não validado no navegador: fechamento por duplo clique (mesmo handler, coberto pelo teste de servidor), porta bloqueada por token, jogador sem permissão, animação visual do impulso e toque em celular.
+
+## Rodada de atalhos do editor e painel de ajuda — 2026-12-12
+
+- Automatizado: `node --test` → **112 testes, 112 aprovados**.
+- `node --check` em todos os arquivos JavaScript: sem falhas.
+- Novo `lib/editor-shortcuts.js` centraliza o mapa de atalhos; o painel de ajuda e o handler de teclado leem a mesma lista, e `tests/editor-shortcuts.test.js` confere que cada combinação exibida resolve para a ação anunciada.
+- Navegador Chromium integrado, sessão real de Mestre:
+  - `Ctrl+O`, `Ctrl+P`, `Ctrl+D`, `Ctrl+R` alternaram/ativaram as ferramentas com popup correto; ortogonal e contínuo permaneceram ligados ao trocar de ferramenta.
+  - `Ctrl+O` com foco no campo de chat não disparou (evento não capturado).
+  - `Ctrl+R` com tecla real **não recarregou** a página (marcador em `window` sobreviveu).
+  - `Ctrl+Z`/`Ctrl+Y` funcionaram com o slider de espessura focado (a causa da regressão era a guarda tratar `INPUT`/`SELECT` como campo de texto).
+  - `Ctrl+C`/`Ctrl+V` duplicaram a parede selecionada (1 → 2) e `Delete` removeu (2 → 1).
+  - `Escape` cancelou um traço de parede em andamento.
+  - Painel `?`: abriu, exibiu Ferramentas/Edição/Desenho, fechou por Escape **sem cancelar** o traço em andamento (a parede foi criada ao soltar) e fechou por clique fora.
+  - Console sem erros.
+- Não validado: comportamento dos aceleradores no menu nativo do Electron e toque em celular.
+
+## Rodada de simplificação: remoção do CAD, F8 e desenho contínuo — 2026-12-12
+
+- Automatizado: `node --test` → **107 testes, 107 aprovados**.
+- `node --check` em todos os arquivos JavaScript: sem falhas.
+- Removidos os testes exclusivos do CAD (`tests/cad.test.js`) e da região CAD de Fog; a geometria ortogonal passou para `lib/walls.js` e ganhou teste próprio.
+- Navegador Chromium integrado, sessão real de Mestre:
+  - F8 ligado: segmento quase horizontal virou exatamente horizontal (`y1 = y2`) e o quase vertical virou vertical (`x1 = x2`).
+  - Desenho contínuo com F8: três segmentos conectados, alternando horizontal/vertical, com o fim de um igual ao início do próximo.
+  - F8 desligado: segmento diagonal preservou as duas componentes.
+  - Tecla F8 alternou o checkbox e o indicador `ORTHO`; console sem erros.
+- Sem regressões: colisão, portas, Fog, lanterna, ACM e integração multissessão continuam cobertos pela suíte.
+
+## Rodada de auditoria funcional dos controles CAD — 2026-12-12
+
+- Automatizado: `node --test` → **114 testes, 114 aprovados**.
+- `node --check` em todos os arquivos JavaScript: sem falhas.
+- Validação manual no navegador Chromium integrado, sessão real de Mestre:
+  - `F7`: com grade ligada, as linhas apareceram em `(48,48,59)` sobre fundo `(23,25,35)`; desligada, a linha sumiu. Antes o F7 alternava o snap, não a grade visual.
+  - `C` em modo paredes: criou 8 segmentos reais formando o círculo (raio quantizado pela grade em 1 célula).
+  - `FOG ADD` + `REC`: ocultou 4 células; `FOG REVEAL` + `REC`: voltou a 0.
+  - `E`: apagou 2 paredes em cliques sucessivos (8 → 6) mantendo o comando ativo.
+  - Pontos de controle: parede selecionada exibiu alças; arrastar uma extremidade alterou `x1/y1` no estado do servidor.
+  - `L`, `PL`, `REC`, entrada numérica `5<90`, `Ctrl+C/V`, `Delete`, `Ctrl+Z/Y` e guarda de digitação já tinham sido validados na rodada anterior.
+  - Console sem erros.
+- Implementado e coberto por teste de unidade, mas **ainda sem teste de integração no navegador**: `O`, `M`, `CO`, `RO`, `TR`, `EX`, `D`, `FOG SUBTRACT/INTERSECT/CLEAR`, `F3`, `F10`, `F12`, `F8` aplicado à geometria.
+
+## Rodada de colisão obrigatória, atalhos e editor CAD — 2026-12-11
+
+- Automatizado: `node --test` → **114 testes, 114 aprovados**.
+- `node --check` em todos os arquivos JavaScript do projeto: sem falhas.
+- Novos testes: colisão obrigatória entre tokens (inclusive com a propriedade antiga desligada), escape de tokens legados empilhados, colisão varrida, helpers do CAD (comandos/aliases, snap de grade, ortogonal, polar, coordenadas absolutas/relativas/polares/distância, object snap com prioridade, retângulo, offset, rotação, trim/extend, rasterização de regiões de Fog), operações de Fog (união/subtração/interseção) no servidor e histórico unificado (desfazer/refazer de paredes e de portas).
+- Navegador Chromium integrado, sessão real de Mestre:
+  - Linha por mouse criou parede; entrada numérica `5<90` criou parede vertical de 5 células.
+  - `REC` criou quatro paredes; `FOG` + `REC` criou uma região de Fog.
+  - `F8`/`F7` alternaram ORTHO/GRID nos indicadores.
+  - `Ctrl+Z` desfez a região de Fog e `Ctrl+Y` refez.
+  - `Ctrl+C`/`Ctrl+V` duplicou a parede selecionada (6 → 7) e `Delete` removeu (7 → 6).
+  - `Ctrl+Z` com foco no campo de comando não alterou nada (guarda de digitação).
+  - Console sem erros.
+- Ainda não validado: celular físico, toque/pinça, rede móvel externa, áudio real, janela Electron, edição de vértices de regiões de Fog e animação de porta em vídeo.
+
+## Rodada de colisão física, portas e corpo inteiro — 2026-12-11
+
+- Automatizado: `node --test` → **104 testes, 104 aprovados**.
+- `node --check` nos 37 arquivos JavaScript do projeto (sem `node_modules`): nenhuma falha.
+- Novos testes: resolução de movimento com CCD/binário, deslizamento por eixo, modo snap, colisão varrida entre tokens, porta como folha física (dobradiça, ângulo), varredura de fechamento, porta com abertura automática, e ACM v7 com campos de porta convertendo v6.
+- Validação manual no navegador Chromium integrado (desktop, não celular), sessão de jogador real:
+  - Arraste contra parede: o token parou no contato físico (centro em 102,425 células) sem mensagem de erro.
+  - Deslizamento: arraste vertical manteve x no contato e moveu y livremente ao longo da parede, inclusive além da extremidade.
+  - Porta: o jogador abriu a porta com clique (permissão habilitada) e só então o token atravessou (x 101,92 → 106,09).
+  - Corpo inteiro com PNG real 100 × 300 e margens transparentes: o conteúdo visível passou a preencher a altura do footprint (núcleo 5 × 33 px + antialiasing ≈ retângulo 5,5 × 36 px; sem o recorte seria ~4,8 × 31,2 px), proporção 40/260 preservada.
+  - Console sem erros.
+- Ainda não validado: celular físico, toque/pinça, rede móvel externa, áudio real, janela Electron e animação da porta em vídeo.
+
+## Rodada de colisão, paredes, portas e corpo inteiro — 2026-12-11
+
+- Automatizado: `node --test` → **94 testes, 94 aprovados**.
+- `node --check` nos 35 arquivos JavaScript do projeto (sem `node_modules`): nenhuma falha.
+- Novos testes: geometria de paredes (horizontal, vertical, diagonal, token pequeno/grande, espessura, travessia por salto, porta aberta/fechada, subtração do trecho da porta), colisão multissessão simultânea, autoridade e permissões de paredes/portas, desfazer/refazer, bloqueio de token por parede, enquadramento de imagens de corpo inteiro (vertical, horizontal, quadrada, escalas e hit test) e ACM v6 com paredes/portas.
+- Validação manual no navegador Chromium integrado (desktop, não celular), com **três sessões reais**: Mestre + jogadores `Ana` e `Beto`:
+  - Parede horizontal desenhada pelo Mestre bloqueou a travessia de Ana; o token parou antes da parede e a interface exibiu “Movimento bloqueado por parede ou porta fechada.”
+  - Porta criada sobre a parede dividiu a estrutura em dois trechos + porta; com a porta aberta Ana atravessou; tentar fechar com o token em cima foi recusado (“há um token na passagem”).
+  - Token de corpo inteiro com PNG real 40 × 160: núcleo sólido medido 7 × 33 px mais bordas antialiased, consistente com o retângulo completo de 9 × 36 px (altura = footprint de 36 px em zoom 75%; proporção 40/160 preservada, sem corte).
+  - Console sem erros nas três abas.
+- Ainda não validado: celular físico, toque/pinça, rede móvel externa, áudio real, diálogos nativos ACM do Electron e clique de jogador em portas no navegador (a permissão é coberta por teste automatizado).
+
+## Rodada de iluminação: cones reais, lanternas individuais e dia/noite — 2026-12-10
+
+- Automatizado: `node --test` → **73 testes, 73 aprovados**.
+- `node --check` em `server.js`, `lib/vision.js`, `lib/acm.js`, `lib/validation.js` e `public/renderer.js`: sem falhas.
+- Novos testes: união de visão de vários tokens do mesmo jogador, iluminação ambiente (presets, personalizado, permissão e sincronização) e persistência ACM v5 com conversão de v4.
+- Validação manual no navegador Chromium integrado (desktop, não celular), com **três sessões reais**: uma Mestre e dois jogadores (`Ana` e `Beto`), cada jogador com seu próprio token:
+  - Lanternas individuais: Ana com cone apontando para cima (rotação 0°) e Beto para baixo (rotação 180°), ambas configuradas pelo Mestre. Cada jogador enxergou apenas o próprio cone; o token do outro permaneceu escurecido.
+  - Formato do cone: a transição claro → escuro na borda ocorreu em 1–2 px (valores intermediários de antialiasing), sem blocos de 36 px da máscara antiga. Ângulo de 360° continua produzindo círculo.
+  - Neblina individual: com a lanterna de Ana ligada, o fundo dentro da visão dela ficou `(21,22,32)`; ao desligar, voltou à neblina `(63,67,81)`. A neblina continuou suprimida na visão de Beto enquanto a lanterna dele estava ligada.
+  - Iluminação ambiente (jogador, sem lanterna): noite `(17,19,25)`, entardecer `(41,44,55)`, dia `(63,67,81)`. A visão do Mestre permaneceu `(63,67,81)` nos três modos.
+  - Noite + lanterna: dentro do cone `(18,19,27)` contra `(6,7,11)` fora do cone.
+  - Fog + iluminação + lanterna: uma célula pintada como oculta dentro do cone exibiu a cor do Fog `(255,0,0)`; uma célula não pintada no mesmo cone exibiu `(18,19,27)`; fora do cone, `(6,7,11)`.
+- Ainda não validado: celular físico, toque/pinça, rede móvel externa, áudio real entre dois aparelhos e diálogos nativos do Electron.
+
+## Rodada de Fog por áreas, Neblina ambiente, lanterna e rotação — 2026-12-10
+
+- Automatizado: `node --test` → **71 testes, 71 aprovados**.
+- `node --check` em `server.js`, `lib/vision.js`, `lib/acm.js`, `lib/validation.js` e `public/renderer.js`: sem falhas.
+- Novos testes automatizados: Fog por máscara de áreas ocultas (máscara vazia não oculta nada), inversão de máscara para saves antigos, camadas separadas de Fog e escuridão, FOV com rotação/alcance/ângulo, lanterna ligada pelo dono do token (alcance/ângulo continuam do Mestre), lote atômico de pintura, ACM v4 e carregamento v2/v3.
+- Validação manual no navegador Chromium integrado (desktop, não celular), com duas abas reais — uma Mestre e uma Jogador:
+  - Ligar o Fog sem pintar não ocultou o mapa; um traço pintado ocultou apenas a região do traço.
+  - Cor `#FF0000` e opacidade 0,5 foram aplicadas na visão do jogador; “Limpar Fog” restaurou o token.
+  - Neblina ambiente alterou o fundo de `(23,25,35)` para `(63,67,81)` sem cobrir o token e sem deixar a tela preta.
+  - A tecla `L` ligou/desligou a lanterna do token selecionado; fora do alcance ficou escuro e desligar restaurou a visão.
+  - Roda do mouse sobre o token selecionado girou o token (0° → 10°) sem alterar o zoom; sem token selecionado, a roda voltou a dar zoom (75% → 65%).
+  - Com ângulo de 90° configurado pela UI do Mestre e rotação 10°, a área à frente ficou visível e as laterais/atrás escuras; uma célula de Fog pintada dentro do cone permaneceu oculta com a cor do Fog.
+- Ainda não validado: celular físico, toque/pinça, rede móvel externa, áudio real entre dois aparelhos e diálogos nativos do Electron.
+
+## Rodada de revisão técnica — 2026-12-10
+
+- Baseline real do pacote antes desta rodada: `node --test` → **62 testes, 61 aprovados, 1 falha** em `tests/tokens.test.js` (token bloqueado ainda podia ser redimensionado pelo jogador). A afirmação anterior de 62/62 não se confirmou no pacote entregue.
+- Após as correções: `node --test` → **69 testes, 69 aprovados**.
+- `node --check`: 30 arquivos JavaScript do projeto (sem `node_modules`) verificados, nenhuma falha.
+- Smoke test do servidor real: `/`, `/api/status`, `/vision.js`, `/board-camera.js`, `/invite-url.js`, `/renderer.js` e `/style.css` responderam 200.
+- Navegador Chromium integrado (desktop, não celular): entrada de jogador em sala real sem erros de console. Amostragem de pixels do Canvas confirmou Fog revelado/oculto, Neblina com FOV de 90°, rotação do cone (0° e 180°), alcance máximo e interseção Fog+Neblina.
+- Novos testes automatizados: FOV (ângulo, rotação, alcance, 360°, valores inválidos), concordância entre a grade de visão e a consulta célula a célula, linha de pintura do Fog, lote atômico de Fog, campos de lanterna (permissão, sincronização, limites), ACM v3 e carregamento v2→v3, TURN opcional e código `SESSION_INVALID`.
+- Ainda não validado nesta rodada: celular físico, rede móvel externa, áudio real entre dois aparelhos, pintura de Fog por toque na janela Electron e diálogos nativos ACM. Procedimento em `docs/MANUAL_TEST_GUIDE.md`.
+
 ## Automatizados
 
 Execute `pnpm test` (ou `npm test`) dentro de `VTT-Dinamico/`. A suíte usa `node:test` e clientes Socket.IO reais contra um servidor em porta efêmera. Ela cobre criação e entrada em salas, senha, autenticação, papéis, tokens, movimento livre e snap, sincronização de fundo/imagem, chat, XSS como texto, parser de dados, limites, reconexão, recusa temporária por sessão ativa, recuperação idempotente de entrada após ACK perdido, roteamento/limpeza da sinalização de voz, montagem de convites com parâmetros preservados e inicialização do Quick Tunnel apontando para a porta efetiva. O teste de túnel usa um processo simulado; ele não substitui o teste real externo. O módulo puro da câmera testa transformações, zoom ancorado, limites e grade visível.

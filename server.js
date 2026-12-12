@@ -9,16 +9,24 @@ const express = require('express');
 const { Server } = require('socket.io');
 const { TunnelManager } = require('./lib/tunnel');
 const { cellPoint } = require('./lib/board-camera');
-const { createFogMask, paintFogCell } = require('./lib/vision');
+const { createFogMask, paintFogCells } = require('./lib/vision');
 const { tokensOverlap } = require('./lib/token-collision');
+const { createTravelCheck, firstTokenContact, maxTravel, pushDistance, resolveMove } = require('./lib/movement');
+const {
+  MAX_WALLS, blockingSegments, doorSweepHitsToken, subtractSegment, tokenFootprintHitsWall, tokenPathHitsWall, validateWall,
+} = require('./lib/walls');
 const { createAcm, parseAcm } = require('./lib/acm');
 const {
+  AMBIENT_MODES,
+  AMBIENT_PRESETS,
   parseDice,
   rollDice,
   MAX_TOKEN_IMAGE_BYTES,
   validateColor,
   validateCoordinates,
   validateImageDataUrl,
+  validateLanternAngle,
+  validateLanternRadius,
   validateMessage,
   validateName,
   validatePassword,
@@ -26,6 +34,7 @@ const {
   validateTokenName,
   validateTokenBoolean,
   validateTokenBorderWidth,
+  validateTokenMass,
   validateTokenOpacity,
   validateTokenRenderMode,
   validateTokenRotation,
@@ -167,10 +176,17 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
     response.setHeader('Permissions-Policy', 'camera=(), microphone=(self), geolocation=()');
     next();
   });
-  app.get('/api/status', (_request, response) => response.json(connectionInfo()));
+  app.get('/api/status', (_request, response) => {
+    response.setHeader('Cache-Control', 'no-store');
+    response.json(connectionInfo());
+  });
   app.get('/board-camera.js', (_request, response) => response.sendFile(path.join(__dirname, 'lib', 'board-camera.js')));
   app.get('/invite-url.js', (_request, response) => response.sendFile(path.join(__dirname, 'lib', 'invite-url.js')));
   app.get('/vision.js', (_request, response) => response.sendFile(path.join(__dirname, 'lib', 'vision.js')));
+  app.get('/walls.js', (_request, response) => response.sendFile(path.join(__dirname, 'lib', 'walls.js')));
+  app.get('/movement.js', (_request, response) => response.sendFile(path.join(__dirname, 'lib', 'movement.js')));
+  app.get('/editor-shortcuts.js', (_request, response) => response.sendFile(path.join(__dirname, 'lib', 'editor-shortcuts.js')));
+  app.get('/token-render.js', (_request, response) => response.sendFile(path.join(__dirname, 'lib', 'token-render.js')));
   app.use(express.static(PUBLIC_DIR, { dotfiles: 'deny', index: 'index.html', fallthrough: true }));
 
   const io = new Server(httpServer, {
@@ -188,6 +204,19 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
     },
   });
 
+  function iceServers() {
+    const servers = [{ urls: 'stun:stun.l.google.com:19302' }];
+    const turnUrl = typeof process.env.VTT_TURN_URL === 'string' ? process.env.VTT_TURN_URL.trim() : '';
+    if (/^turns?:[^\s]+$/u.test(turnUrl)) {
+      servers.push({
+        urls: turnUrl,
+        username: process.env.VTT_TURN_USERNAME || '',
+        credential: process.env.VTT_TURN_CREDENTIAL || '',
+      });
+    }
+    return servers;
+  }
+
   function connectionInfo() {
     const ipLocal = localIp || getLocalIp();
     const tunnelState = tunnel.getState();
@@ -197,6 +226,7 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       linkLocal: actualPort ? `http://${ipLocal}:${actualPort}` : null,
       linkPublico: tunnelState.status === 'online' ? tunnelState.url : null,
       statusTunel: { status: tunnelState.status, provider: tunnelState.provider, error: tunnelState.error },
+      iceServers: iceServers(),
     };
   }
 
@@ -209,7 +239,7 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
     return session;
   }
 
-  function snapshot(room, memberId, { includeBackground = true, includeTokenImages = true } = {}) {
+  function snapshot(room, memberId, { includeBackground = true, includeTokenImages = true, includeWalls = true } = {}) {
     const state = {
       id: room.id,
       mestre: { memberId: room.masterMemberId, name: room.members.get(room.masterMemberId)?.name || room.masterName },
@@ -218,14 +248,22 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
         inVoice: room.voiceMembers.has(id), speaking: room.voiceMembers.get(id)?.speaking || false,
       })),
       tokens: [...room.tokens.values()].map(({ id, name, x, y, color, ownerId, ownerName, size, image,
-        renderMode, rotation, flipX, opacity, showName, borderColor, borderWidth, locked, collision, lantern }) => ({
+        renderMode, rotation, flipX, opacity, showName, borderColor, borderWidth, locked, collision, lantern,
+        lanternRadius, lanternAngle, mass }) => ({
         id, name, x, y, color, ownerId, ownerName, size,
         renderMode, rotation, flipX, opacity, showName, borderColor, borderWidth, locked, collision, lantern,
+        lanternRadius, lanternAngle, mass,
         ...(includeTokenImages ? { image: image || null } : {}),
       })),
       snapToGrid: room.snapToGrid,
       fog: { ...room.fog },
       mistEnabled: room.mistEnabled,
+      mistOpacity: room.mistOpacity,
+      ambient: { ...room.ambient },
+      doorsInteractive: room.doorsInteractive,
+      canUndo: room.editHistory.past.length > 0,
+      canRedo: room.editHistory.future.length > 0,
+      ...(includeWalls ? { walls: room.walls.map((wall) => ({ ...wall })) } : {}),
       diceButtons: room.diceButtons.map((button) => ({ ...button })),
       diceMethod: room.members.get(memberId)?.diceMethod || 'escrita',
       voiceMembers: [...room.voiceMembers.keys()],
@@ -238,11 +276,12 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
     return state;
   }
 
-  function broadcastRoom(room, { includeBackground = false, includeTokenImages = false } = {}) {
+  function broadcastRoom(room, { includeBackground = false, includeTokenImages = false, exceptMemberId = null, includeWalls = false } = {}) {
     for (const member of room.members.values()) {
+      if (member.memberId === exceptMemberId) continue;
       const session = sessions.get(member.sessionToken);
       if (!session?.activeSocketId) continue;
-      io.sockets.sockets.get(session.activeSocketId)?.emit('sala:estado', snapshot(room, member.memberId, { includeBackground, includeTokenImages }));
+      io.sockets.sockets.get(session.activeSocketId)?.emit('sala:estado', snapshot(room, member.memberId, { includeBackground, includeTokenImages, includeWalls }));
     }
   }
 
@@ -268,7 +307,7 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
     room.memberRevision += 1;
     socket.data.sessionToken = session.sessionToken;
     socket.join(room.id);
-    broadcastRoom(room);
+    broadcastRoom(room, { exceptMemberId: session.memberId });
     const state = snapshot(room, session.memberId);
     socket.emit('sala:estado', state);
     return state;
@@ -306,6 +345,132 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
     return true;
   }
 
+  function pushEdit(room, undo, redo, tag = null) {
+    room.editHistory.past.push({ undo, redo, tag, at: Date.now() });
+    if (room.editHistory.past.length > 40) room.editHistory.past.shift();
+    room.editHistory.future = [];
+  }
+
+  function pushFogEdit(room, before, after) {
+    const last = room.editHistory.past.at(-1);
+    if (last?.tag === 'fog' && Date.now() - last.at < 1000) {
+      last.redo = () => { room.fog.hiddenMask = after; };
+      last.at = Date.now();
+      room.editHistory.future = [];
+      return;
+    }
+    pushEdit(room, () => { room.fog.hiddenMask = before; }, () => { room.fog.hiddenMask = after; }, 'fog');
+  }
+
+  function applyEdit(room, direction) {
+    const source = direction === 'undo' ? room.editHistory.past : room.editHistory.future;
+    if (!source.length) throw new Error(direction === 'undo' ? 'Nada para desfazer.' : 'Nada para refazer.');
+    const entry = source.pop();
+    (direction === 'undo' ? entry.undo : entry.redo)();
+    (direction === 'undo' ? room.editHistory.future : room.editHistory.past).push(entry);
+    broadcastRoom(room, { includeBackground: true, includeTokenImages: true, includeWalls: true });
+  }
+
+  function commitWalls(room, nextWalls) {
+    const previous = room.walls;
+    const next = nextWalls;
+    pushEdit(room,
+      () => { room.walls = previous; },
+      () => { room.walls = next; });
+    room.walls = next;
+    broadcastRoom(room, { includeWalls: true });
+  }
+
+  function wallById(room, id) {
+    if (typeof id !== 'string') throw new Error('Parede inválida.');
+    const wall = room.walls.find((item) => item.id === id);
+    if (!wall) throw new Error('Parede não encontrada.');
+    return wall;
+  }
+
+  function tokenCenters(room) {
+    return [...room.tokens.values()].map((token) => ({ ...token, x: token.x + 0.5, y: token.y + 0.5 }));
+  }
+
+  function travelCheck(room, size, selfId = null, allowEscape = true) {
+    return createTravelCheck({
+      size, collision: true, walls: room.walls, tokens: tokenCenters(room), selfId, now: Date.now(), allowEscape,
+    });
+  }
+
+  function assertNoWall(room, point, size, message = 'Posição bloqueada por parede ou porta fechada.') {
+    const now = Date.now();
+    for (const wall of room.walls) {
+      for (const segment of blockingSegments(wall, now)) {
+        if (tokenFootprintHitsWall(segment, point, size)) throw new Error(message);
+      }
+    }
+  }
+
+  function assertPositionClear(room, point, size, selfId, message = 'Posição ocupada por parede, porta ou outro token.') {
+    if (!travelCheck(room, size, selfId, false)(point, point)) throw new Error(message);
+  }
+
+  function canPassWalls(room, from, to, size) {
+    const now = Date.now();
+    for (const wall of room.walls) {
+      for (const segment of blockingSegments(wall, now)) {
+        if (tokenFootprintHitsWall(segment, from, size)) continue;
+        if (tokenPathHitsWall(segment, from, to, size)) return false;
+      }
+    }
+    return true;
+  }
+
+  function assertNoWallPath(room, from, to, size) {
+    if (!canPassWalls(room, from, to, size)) throw new Error('Movimento bloqueado por parede ou porta fechada.');
+  }
+
+  function tokenTravelOnly(from, to, size, room, selfId) {
+    return createTravelCheck({
+      size, collision: true, walls: [], tokens: tokenCenters(room), selfId, allowEscape: true,
+    })(from, to);
+  }
+
+  // Momentum push: the struck token is resolved against walls, doors and the
+  // other tokens, and the whole displacement is one undoable operation.
+  function pushToken(room, target, direction, distance) {
+    if (!(distance >= 0.15)) return null;
+    const now = Date.now();
+    if (target.pushedAt && now - target.pushedAt < 250) return null;
+    const from = { x: target.x + 0.5, y: target.y + 0.5 };
+    const desired = { x: from.x + direction.x * distance, y: from.y + direction.y * distance };
+    const canTravel = createTravelCheck({
+      size: target.size, collision: true, walls: room.walls, tokens: tokenCenters(room), selfId: target.id, now,
+    });
+    const resolved = resolveMove({ from, desired, canTravel });
+    const next = { x: resolved.x - 0.5, y: resolved.y - 0.5 };
+    if (Math.hypot(next.x - target.x, next.y - target.y) < 0.05) return null;
+    const previous = { x: target.x, y: target.y };
+    Object.assign(target, next, { pushedAt: now });
+    pushEdit(room,
+      () => Object.assign(target, previous),
+      () => Object.assign(target, next));
+    return { tokenId: target.id, from: previous, to: { ...next } };
+  }
+
+  // Places a new token on the nearest free spot instead of failing in a crowd.
+  function freeTokenPoint(room, requested, size) {
+    const canOccupy = travelCheck(room, size, null, false);
+    const center = (point) => ({ x: point.x + 0.5, y: point.y + 0.5 });
+    if (canOccupy(center(requested), center(requested))) return requested;
+    for (let ring = 1; ring <= 8; ring += 1) {
+      for (let dy = -ring; dy <= ring; dy += 1) {
+        for (let dx = -ring; dx <= ring; dx += 1) {
+          if (Math.max(Math.abs(dx), Math.abs(dy)) !== ring) continue;
+          const candidate = cellPoint({ x: requested.x + dx, y: requested.y + dy }, room.snapToGrid, size);
+          if (canOccupy(center(candidate), center(candidate))) return candidate;
+        }
+      }
+    }
+    throw new Error('Não há espaço livre para criar o token.');
+  }
+
   function register(socket, eventName, handler) {
     socket.on(eventName, async (...args) => {
       const ack = typeof args.at(-1) === 'function' ? args.pop() : null;
@@ -324,7 +489,11 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
     if (token === undefined || token === null || token === '') return next();
     if (typeof token !== 'string' || token.length > 128) return next(new Error('Sessão inválida.'));
     const session = sessions.get(token);
-    if (!session) return next(new Error('Sessão inválida ou expirada.'));
+    if (!session) {
+      const error = new Error('Sessão inválida ou expirada.');
+      error.data = { code: 'SESSION_INVALID' };
+      return next(error);
+    }
     if (session.activeSocketId) {
       const error = sessionAlreadyActiveError();
       error.data = { code: error.code };
@@ -396,17 +565,19 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       if (room.tokens.size >= MAX_TOKENS) throw new Error('A sala atingiu o limite de tokens.');
       const name = validateTokenName(payload.name);
       const size = payload.size === undefined ? 1 : validateTokenSize(payload.size);
-      const { x, y } = cellPoint(validateCoordinates(payload.x, payload.y), room.snapToGrid, size);
+      const requested = cellPoint(validateCoordinates(payload.x, payload.y), room.snapToGrid, size);
+      const { x, y } = freeTokenPoint(room, requested, size);
       const color = validateColor(payload.color);
       const token = {
         id: crypto.randomBytes(8).toString('hex'), name, x, y, color, size, image: null,
         renderMode: 'circle', rotation: 0, flipX: false, opacity: 1,
         showName: true, borderColor: '#141017', borderWidth: 1.5,
-        locked: false, collision: false, lantern: false,
+        locked: false, collision: false, lantern: false, lanternRadius: 3, lanternAngle: 90, mass: 1,
         ownerId: session.memberId,
         ownerName: session.name,
       };
       room.tokens.set(token.id, token);
+      pushEdit(room, () => { room.tokens.delete(token.id); }, () => { room.tokens.set(token.id, token); });
       broadcastRoom(room);
       return { tokenId: token.id };
     });
@@ -419,25 +590,63 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       if (session.role !== 'mestre' && token.ownerId !== session.memberId) throw new Error('Você só pode mover seus próprios tokens.');
       if (session.role !== 'mestre' && token.locked) throw new Error('Este token está bloqueado pelo Mestre.');
       const { x, y } = cellPoint(validateCoordinates(payload.x, payload.y), room.snapToGrid, token.size);
-      const candidate = { ...token, x, y };
-      if ([...room.tokens.values()].some((other) => other.id !== token.id && tokensOverlap(candidate, other))) {
-        throw new Error('Movimento rejeitado: o token colidiria com outro token.');
+      const fromCenter = { x: token.x + 0.5, y: token.y + 0.5 };
+      const toCenter = { x: x + 0.5, y: y + 0.5 };
+      const intentPoint = payload.intentX !== undefined && payload.intentY !== undefined
+        ? cellPoint(validateCoordinates(payload.intentX, payload.intentY), room.snapToGrid, token.size)
+        : { x, y };
+      const intentCenter = { x: intentPoint.x + 0.5, y: intentPoint.y + 0.5 };
+      assertNoWallPath(room, fromCenter, toCenter, token.size);
+
+      let pushed = null;
+      const contact = firstTokenContact({
+        from: fromCenter, to: intentCenter, size: token.size, tokens: tokenCenters(room), selfId: token.id,
+      });
+      if (contact) {
+        const intentLength = Math.hypot(intentCenter.x - fromCenter.x, intentCenter.y - fromCenter.y) || 1;
+        const wallLimit = maxTravel(fromCenter, intentCenter, (from, to) => canPassWalls(room, from, to, token.size));
+        const wallT = Math.hypot(wallLimit.x - fromCenter.x, wallLimit.y - fromCenter.y) / intentLength;
+        const target = room.tokens.get(contact.tokenId);
+        if (target && wallT >= contact.t - 1e-6) {
+          const contactPoint = {
+            x: fromCenter.x + (intentCenter.x - fromCenter.x) * contact.t,
+            y: fromCenter.y + (intentCenter.y - fromCenter.y) * contact.t,
+          };
+          const targetCenter = { x: target.x + 0.5, y: target.y + 0.5 };
+          const dx = targetCenter.x - contactPoint.x;
+          const dy = targetCenter.y - contactPoint.y;
+          const length = Math.hypot(dx, dy) || 1;
+          const speed = Math.min(5, intentLength);
+          const distance = pushDistance({
+            speed, moverMass: token.mass ?? 1, targetMass: target.mass ?? 1,
+          });
+          pushed = pushToken(room, target, { x: dx / length, y: dy / length }, distance);
+        }
       }
-      Object.assign(token, { x, y });
+      const clamped = maxTravel(fromCenter, toCenter, (from, to) => tokenTravelOnly(from, to, token.size, room, token.id));
+      const finalX = clamped.x - 0.5;
+      const finalY = clamped.y - 0.5;
+      const previousPosition = { x: token.x, y: token.y };
+      Object.assign(token, { x: finalX, y: finalY });
+      pushEdit(room, () => Object.assign(token, previousPosition), () => Object.assign(token, { x: finalX, y: finalY }));
       broadcastRoom(room);
-      return { tokenId: token.id, x, y };
+      if (pushed) io.to(room.id).emit('token:empurrado', pushed);
+      return { tokenId: token.id, x: finalX, y: finalY, ...(pushed ? { pushed: pushed.tokenId } : {}) };
     });
 
     register(socket, 'token:atualizar', async (payload = {}) => {
       const { room, session } = roomForSocket(socket);
-      if (!limiter.allow(`token:update:${session.memberId}`, 20, 10_000)) throw new Error('Muitas alterações de token. Aguarde um pouco.');
+      const rotationOnly = Object.keys(payload).every((key) => key === 'tokenId' || key === 'rotation');
+      const updateKey = rotationOnly ? `token:rotate:${session.memberId}` : `token:update:${session.memberId}`;
+      if (!limiter.allow(updateKey, rotationOnly ? 60 : 20, 10_000)) throw new Error('Muitas alterações de token. Aguarde um pouco.');
       const token = room.tokens.get(payload.tokenId);
       if (!token) throw new Error('Token não encontrado.');
       if (session.role !== 'mestre' && token.ownerId !== session.memberId) throw new Error('Você só pode alterar seus próprios tokens.');
+      if (session.role !== 'mestre' && token.locked) throw new Error('Este token está bloqueado pelo Mestre.');
 
-      const masterOnly = ['locked', 'collision', 'lantern'];
+      const masterOnly = ['locked', 'collision', 'lanternRadius', 'lanternAngle', 'mass'];
       if (session.role !== 'mestre' && masterOnly.some((field) => Object.hasOwn(payload, field))) {
-        throw new Error('Apenas o Mestre pode alterar bloqueio, colisão e lanterna.');
+        throw new Error('Apenas o Mestre pode alterar bloqueio, colisão e alcance/ângulo da lanterna.');
       }
 
       const updates = {};
@@ -450,9 +659,14 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       if (Object.hasOwn(payload, 'showName')) updates.showName = validateTokenBoolean(payload.showName, 'Visibilidade do nome');
       if (Object.hasOwn(payload, 'borderColor')) updates.borderColor = validateColor(payload.borderColor);
       if (Object.hasOwn(payload, 'borderWidth')) updates.borderWidth = validateTokenBorderWidth(payload.borderWidth);
-      for (const field of masterOnly) {
+      for (const field of ['locked', 'collision']) {
         if (Object.hasOwn(payload, field)) updates[field] = validateTokenBoolean(payload[field], field);
       }
+      // The owner may toggle their own lantern; its range and aperture stay Master-only.
+      if (Object.hasOwn(payload, 'lantern')) updates.lantern = validateTokenBoolean(payload.lantern, 'Lanterna');
+      if (Object.hasOwn(payload, 'lanternRadius')) updates.lanternRadius = validateLanternRadius(payload.lanternRadius);
+      if (Object.hasOwn(payload, 'lanternAngle')) updates.lanternAngle = validateLanternAngle(payload.lanternAngle);
+      if (Object.hasOwn(payload, 'mass')) updates.mass = validateTokenMass(payload.mass);
       if (Object.hasOwn(payload, 'size')) {
         updates.size = validateTokenSize(payload.size);
         Object.assign(updates, cellPoint({ x: token.x, y: token.y }, room.snapToGrid, updates.size));
@@ -465,12 +679,18 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
         if (nextImageBytes > MAX_TOKEN_IMAGE_BYTES_PER_ROOM) throw new Error('A sala atingiu o limite total de 2 MB em imagens de token.');
       }
       if (!Object.keys(updates).length) throw new Error('Nenhuma alteração informada.');
-      const candidate = { ...token, ...updates };
-      if ([...room.tokens.values()].some((other) => other.id !== token.id && tokensOverlap(candidate, other))) {
-        throw new Error('Alteração rejeitada: os tokens colidiriam.');
+      if (updates.size !== undefined) {
+        assertPositionClear(room, { x: (updates.x ?? token.x) + 0.5, y: (updates.y ?? token.y) + 0.5 }, updates.size, token.id,
+          'Alteração rejeitada: o token ficaria sobre uma parede, porta ou outro token.');
       }
+      const previousFields = {};
+      for (const key of Object.keys(updates)) previousFields[key] = token[key];
+      const previousImageBytes = room.tokenImageBytes;
       Object.assign(token, updates);
       room.tokenImageBytes = nextImageBytes;
+      pushEdit(room,
+        () => { Object.assign(token, previousFields); room.tokenImageBytes = previousImageBytes; },
+        () => { Object.assign(token, updates); room.tokenImageBytes = nextImageBytes; });
       broadcastRoom(room, { includeTokenImages: Object.hasOwn(payload, 'image') });
       return { tokenId: token.id };
     });
@@ -480,8 +700,13 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       const token = room.tokens.get(payload.tokenId);
       if (!token) throw new Error('Token não encontrado.');
       if (session.role !== 'mestre' && token.ownerId !== session.memberId) throw new Error('Você só pode remover seus próprios tokens.');
-      if (token.image) room.tokenImageBytes -= Buffer.byteLength(token.image.slice(token.image.indexOf(',') + 1), 'base64');
+      const removed = token;
+      const removedBytes = token.image ? Buffer.byteLength(token.image.slice(token.image.indexOf(',') + 1), 'base64') : 0;
       room.tokens.delete(token.id);
+      room.tokenImageBytes -= removedBytes;
+      pushEdit(room,
+        () => { room.tokens.set(removed.id, removed); room.tokenImageBytes += removedBytes; },
+        () => { room.tokens.delete(removed.id); room.tokenImageBytes -= removedBytes; });
       broadcastRoom(room);
       return { tokenId: token.id };
     });
@@ -509,6 +734,12 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
           throw new Error('Modo rejeitado: o snap criaria sobreposição entre tokens.');
         }
       }
+      if (payload.snapToGrid) {
+        for (const candidate of candidates) {
+          assertNoWall(room, { x: candidate.x + 0.5, y: candidate.y + 0.5 }, candidate.size,
+            'Modo rejeitado: o snap colocaria um token sobre uma parede ou porta fechada.');
+        }
+      }
       room.snapToGrid = payload.snapToGrid;
       for (let index = 0; index < tokens.length; index += 1) Object.assign(tokens[index], { x: candidates[index].x, y: candidates[index].y });
       broadcastRoom(room);
@@ -519,25 +750,177 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       const { room, session } = roomForSocket(socket);
       requireMaster(session);
       if (!limiter.allow(`vision:config:${session.memberId}`, 20, 60_000)) throw new Error('Muitas alterações de visão. Aguarde um pouco.');
-      const updates = {};
-      if (Object.hasOwn(payload, 'fogEnabled')) updates.enabled = validateTokenBoolean(payload.fogEnabled, 'Fog of War');
-      if (Object.hasOwn(payload, 'mistEnabled')) room.mistEnabled = validateTokenBoolean(payload.mistEnabled, 'Neblina');
-      if (!Object.keys(updates).length && !Object.hasOwn(payload, 'mistEnabled')) throw new Error('Nenhuma configuração de visão informada.');
-      Object.assign(room.fog, updates);
+      const fogUpdates = {};
+      let mistEnabled;
+      let mistOpacity;
+      let ambientMode;
+      let ambientLevel;
+      if (Object.hasOwn(payload, 'fogEnabled')) fogUpdates.enabled = validateTokenBoolean(payload.fogEnabled, 'Fog of War');
+      if (Object.hasOwn(payload, 'fogColor')) fogUpdates.color = validateColor(payload.fogColor);
+      if (Object.hasOwn(payload, 'fogOpacity')) fogUpdates.opacity = validateTokenOpacity(payload.fogOpacity);
+      if (Object.hasOwn(payload, 'mistEnabled')) mistEnabled = validateTokenBoolean(payload.mistEnabled, 'Neblina');
+      if (Object.hasOwn(payload, 'mistOpacity')) mistOpacity = validateTokenOpacity(payload.mistOpacity);
+      if (Object.hasOwn(payload, 'ambientMode')) {
+        if (!AMBIENT_MODES.includes(payload.ambientMode)) throw new Error('Modo de iluminação inválido.');
+        ambientMode = payload.ambientMode;
+      }
+      if (Object.hasOwn(payload, 'ambientLevel')) ambientLevel = validateTokenOpacity(payload.ambientLevel);
+      if (!Object.keys(fogUpdates).length && mistEnabled === undefined && mistOpacity === undefined
+        && ambientMode === undefined && ambientLevel === undefined) {
+        throw new Error('Nenhuma configuração de visão informada.');
+      }
+      Object.assign(room.fog, fogUpdates);
+      if (mistEnabled !== undefined) room.mistEnabled = mistEnabled;
+      if (mistOpacity !== undefined) room.mistOpacity = mistOpacity;
+      if (ambientMode !== undefined) {
+        room.ambient.mode = ambientMode;
+        if (ambientMode !== 'personalizado') room.ambient.level = AMBIENT_PRESETS[ambientMode];
+      }
+      if (ambientLevel !== undefined) {
+        room.ambient.level = ambientLevel;
+        room.ambient.mode = 'personalizado';
+      }
       broadcastRoom(room);
-      return { fog: { ...room.fog }, mistEnabled: room.mistEnabled };
+      return {
+        fog: { ...room.fog }, mistEnabled: room.mistEnabled, mistOpacity: room.mistOpacity,
+        ambient: { ...room.ambient },
+      };
     });
 
     register(socket, 'visao:fog:pintar', async (payload = {}) => {
       const { room, session } = roomForSocket(socket);
       requireMaster(session);
       if (!limiter.allow(`vision:paint:${session.memberId}`, 120, 10_000)) throw new Error('Muitas alterações no Fog of War.');
-      if (!Number.isInteger(payload.x) || !Number.isInteger(payload.y) || typeof payload.revealed !== 'boolean') {
-        throw new Error('Área do Fog of War inválida.');
+      // `hidden` is the current contract; `revealed` is accepted inverted so a
+      // cached older renderer keeps working during a server restart.
+      const hidden = typeof payload.hidden === 'boolean' ? payload.hidden
+        : typeof payload.revealed === 'boolean' ? !payload.revealed : null;
+      if (hidden === null) throw new Error('Área do Fog of War inválida.');
+      const cells = Array.isArray(payload.cells) ? payload.cells : [{ x: payload.x, y: payload.y }];
+      if (!cells.length || cells.length > 32) throw new Error('Área do Fog of War inválida.');
+      const unique = new Map();
+      for (const cell of cells) {
+        if (!cell || !Number.isInteger(cell.x) || !Number.isInteger(cell.y)) throw new Error('Área do Fog of War inválida.');
+        unique.set(`${cell.x}:${cell.y}`, { x: cell.x, y: cell.y });
       }
-      room.fog.revealedMask = paintFogCell(room.fog.revealedMask, payload.x, payload.y, payload.revealed);
+      // Paint into a local copy so an invalid cell never partially changes the room.
+      const previousMask = room.fog.hiddenMask;
+      room.fog.hiddenMask = paintFogCells(room.fog.hiddenMask, [...unique.values()], hidden);
+      pushFogEdit(room, previousMask, room.fog.hiddenMask);
       broadcastRoom(room);
-      return { x: payload.x, y: payload.y, revealed: payload.revealed };
+      return { count: unique.size, hidden };
+    });
+
+    register(socket, 'visao:fog:limpar', async () => {
+      const { room, session } = roomForSocket(socket);
+      requireMaster(session);
+      if (!limiter.allow(`vision:clear:${session.memberId}`, 10, 60_000)) throw new Error('Muitas limpezas do Fog of War.');
+      const previousMask = room.fog.hiddenMask;
+      room.fog.hiddenMask = createFogMask();
+      pushFogEdit(room, previousMask, room.fog.hiddenMask);
+      broadcastRoom(room);
+      return { cleared: true };
+    });
+
+    register(socket, 'paredes:adicionar', async (payload = {}) => {
+      const { room, session } = roomForSocket(socket);
+      requireMaster(session);
+      if (!limiter.allow(`wall:add:${session.memberId}`, 60, 60_000)) throw new Error('Muitas alterações de paredes.');
+      if (room.walls.length >= MAX_WALLS) throw new Error('A sala atingiu o limite de paredes e portas.');
+      const wall = { id: crypto.randomBytes(8).toString('hex'), ...validateWall(payload), openedAt: null };
+      let nextWalls = [];
+      if (wall.kind === 'porta') {
+        // A door replaces the collinear wall stretch under it instead of
+        // requiring the Master to erase the whole structure by hand.
+        for (const existing of room.walls) {
+          if (existing.kind !== 'parede') { nextWalls.push(existing); continue; }
+          const pieces = subtractSegment(existing, wall);
+          const unchanged = pieces.length === 1 && pieces[0].x1 === existing.x1 && pieces[0].y1 === existing.y1
+            && pieces[0].x2 === existing.x2 && pieces[0].y2 === existing.y2;
+          if (unchanged) nextWalls.push(existing);
+          else for (const piece of pieces) nextWalls.push({ ...existing, ...piece, id: crypto.randomBytes(8).toString('hex') });
+        }
+      } else {
+        nextWalls = [...room.walls];
+      }
+      if (nextWalls.length >= MAX_WALLS) throw new Error('A sala atingiu o limite de paredes e portas.');
+      nextWalls.push(wall);
+      commitWalls(room, nextWalls);
+      return { wallId: wall.id, wall: { ...wall } };
+    });
+
+    register(socket, 'paredes:atualizar', async (payload = {}) => {
+      const { room, session } = roomForSocket(socket);
+      requireMaster(session);
+      if (!limiter.allow(`wall:update:${session.memberId}`, 60, 60_000)) throw new Error('Muitas alterações de paredes.');
+      const wall = wallById(room, payload.id);
+      const updated = { ...wall, ...validateWall({ ...wall, ...payload, kind: wall.kind }), id: wall.id };
+      commitWalls(room, room.walls.map((item) => (item.id === wall.id ? updated : item)));
+      return { wall: { ...updated } };
+    });
+
+    register(socket, 'paredes:remover', async (payload = {}) => {
+      const { room, session } = roomForSocket(socket);
+      requireMaster(session);
+      if (!limiter.allow(`wall:remove:${session.memberId}`, 60, 60_000)) throw new Error('Muitas alterações de paredes.');
+      const wall = wallById(room, payload.id);
+      commitWalls(room, room.walls.filter((item) => item.id !== wall.id));
+      return { wallId: wall.id };
+    });
+
+    register(socket, 'paredes:limpar', async () => {
+      const { room, session } = roomForSocket(socket);
+      requireMaster(session);
+      if (!limiter.allow(`wall:clear:${session.memberId}`, 10, 60_000)) throw new Error('Muitas limpezas de paredes.');
+      if (!room.walls.length) return { cleared: false };
+      commitWalls(room, []);
+      return { cleared: true };
+    });
+
+    register(socket, 'historico:desfazer', async () => {
+      const { room, session } = roomForSocket(socket);
+      requireMaster(session);
+      if (!limiter.allow(`history:undo:${session.memberId}`, 60, 60_000)) throw new Error('Muitas operações de histórico.');
+      applyEdit(room, 'undo');
+      return { canUndo: room.editHistory.past.length > 0, canRedo: room.editHistory.future.length > 0 };
+    });
+
+    register(socket, 'historico:refazer', async () => {
+      const { room, session } = roomForSocket(socket);
+      requireMaster(session);
+      if (!limiter.allow(`history:redo:${session.memberId}`, 60, 60_000)) throw new Error('Muitas operações de histórico.');
+      applyEdit(room, 'redo');
+      return { canUndo: room.editHistory.past.length > 0, canRedo: room.editHistory.future.length > 0 };
+    });
+
+    register(socket, 'portas:interativas', async (payload = {}) => {
+      const { room, session } = roomForSocket(socket);
+      requireMaster(session);
+      if (typeof payload.enabled !== 'boolean') throw new Error('Configuração de portas inválida.');
+      room.doorsInteractive = payload.enabled;
+      broadcastRoom(room, { includeWalls: true });
+      return { doorsInteractive: room.doorsInteractive };
+    });
+
+    register(socket, 'porta:estado', async (payload = {}) => {
+      const { room, session } = roomForSocket(socket);
+      const wall = wallById(room, payload.id);
+      if (wall.kind !== 'porta') throw new Error('O segmento selecionado não é uma porta.');
+      if (session.role !== 'mestre' && !room.doorsInteractive) throw new Error('Apenas o Mestre pode alterar portas nesta mesa.');
+      if (!limiter.allow(`door:${session.memberId}`, 30, 10_000)) throw new Error('Muitas alterações de porta.');
+      if (typeof payload.open !== 'boolean') throw new Error('Estado da porta inválido.');
+      if (!payload.open) {
+        const now = Date.now();
+        for (const token of room.tokens.values()) {
+          if (doorSweepHitsToken(wall, now, { x: token.x + 0.5, y: token.y + 0.5 }, token.size)) {
+            throw new Error('Não é possível fechar a porta: há um token na passagem.');
+          }
+        }
+      }
+      commitWalls(room, room.walls.map((item) => (
+        item.id === wall.id ? { ...item, open: payload.open, openedAt: Date.now() } : item
+      )));
+      return { wallId: wall.id, open: payload.open };
     });
 
     register(socket, 'dados:metodo', async (payload = {}) => {
@@ -794,8 +1177,13 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       tokenImageBytes: 0,
       background: null,
       snapToGrid: true,
-      fog: { enabled: false, revealedMask: createFogMask() },
+      fog: { enabled: false, hiddenMask: createFogMask(), color: '#000000', opacity: 1 },
       mistEnabled: false,
+      mistOpacity: 0.3,
+      ambient: { mode: 'dia', level: AMBIENT_PRESETS.dia },
+      walls: [],
+      doorsInteractive: false,
+      editHistory: { past: [], future: [] },
       diceButtons: [],
       voiceMembers: new Map(),
       memberRevision: 0,
@@ -855,7 +1243,18 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       tokens: [...room.tokens.values()],
       snapToGrid: room.snapToGrid,
       diceButtons: room.diceButtons,
-      vision: { fogEnabled: room.fog.enabled, mistEnabled: room.mistEnabled, revealedMask: room.fog.revealedMask },
+      walls: room.walls,
+      doorsInteractive: room.doorsInteractive,
+      vision: {
+        fogEnabled: room.fog.enabled,
+        fogColor: room.fog.color,
+        fogOpacity: room.fog.opacity,
+        hiddenMask: room.fog.hiddenMask,
+        mistEnabled: room.mistEnabled,
+        mistOpacity: room.mistOpacity,
+        ambientMode: room.ambient.mode,
+        ambientLevel: room.ambient.level,
+      },
     });
   }
 
@@ -881,15 +1280,42 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
         ownerName: owner.name,
       };
     });
+    // Legacy ACMs may have stacked tokens from when collision was optional.
+    // Separate them deterministically instead of refusing the archive.
+    const placed = [];
+    for (const token of tokens) {
+      let candidate = { ...token };
+      let attempts = 0;
+      while (placed.some((other) => tokensOverlap(candidate, other)) && attempts < 400) {
+        attempts += 1;
+        const ring = Math.ceil(Math.sqrt(attempts));
+        const angle = attempts * 2.399963229728653;
+        candidate = {
+          ...token,
+          ...cellPoint({ x: token.x + Math.cos(angle) * ring, y: token.y + Math.sin(angle) * ring }, restored.snapToGrid, token.size),
+        };
+      }
+      placed.push(candidate);
+    }
     // The full archive is validated before this atomic replacement.
     room.background = restored.background;
-    room.tokens = new Map(tokens.map((token) => [token.id, token]));
+    room.tokens = new Map(placed.map((token) => [token.id, token]));
     room.tokenImageBytes = restored.tokenImageBytes;
     room.snapToGrid = restored.snapToGrid;
     room.diceButtons = restored.diceButtons;
-    room.fog = { enabled: restored.vision.fogEnabled, revealedMask: restored.vision.revealedMask };
+    room.fog = {
+      enabled: restored.vision.fogEnabled,
+      hiddenMask: restored.vision.hiddenMask,
+      color: restored.vision.fogColor,
+      opacity: restored.vision.fogOpacity,
+    };
     room.mistEnabled = restored.vision.mistEnabled;
-    broadcastRoom(room, { includeBackground: true, includeTokenImages: true });
+    room.mistOpacity = restored.vision.mistOpacity;
+    room.ambient = { mode: restored.vision.ambientMode, level: restored.vision.ambientLevel };
+    room.walls = restored.walls.map((wall) => ({ ...wall }));
+    room.doorsInteractive = restored.doorsInteractive;
+    room.editHistory = { past: [], future: [] };
+    broadcastRoom(room, { includeBackground: true, includeTokenImages: true, includeWalls: true });
     return snapshot(room, session.memberId);
   }
 
@@ -919,7 +1345,10 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
   }
   // Tunnel starts after listen(), so pass the real port when 3000 was busy.
   tunnel.port = actualPort;
-  localIp = await getRoutedIp();
+  // Prefer a physical LAN interface for the local invite: the routed address
+  // can be a VPN interface, which phones on the same Wi-Fi cannot reach.
+  const lanIp = getLocalIp();
+  localIp = lanIp === '127.0.0.1' ? await getRoutedIp() : lanIp;
   onConnectionInfo?.(connectionInfo());
 
   return {
