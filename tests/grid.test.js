@@ -70,7 +70,7 @@ test('espaçamento da grade e token grande persistem no ACM', async (t) => {
   const { socket: master, room } = await createMaster(server);
   await emit(master, 'mapa:grade', { gridSpacing: 96 });
   await emit(master, 'token:add', { name: 'Grande', x: 10, y: 10, size: 10, color: '#aa55cc' });
-  const archive = server.exportAcm(master.id);
+  const archive = await server.exportAcm(master.id);
   const { parseAcm } = require('../lib/acm');
   const restored = parseAcm(archive);
   assert.equal(restored.cellSize, 96, 'o campo ACM cellSize guarda o espaçamento visual');

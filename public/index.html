@@ -90,6 +90,21 @@
         <p class="small-note">O túnel só abre quando o Mestre pedir. A mesa local continua ativa se o serviço externo falhar.</p>
         <p id="tunnel-help" class="small-note" hidden></p>
         <button id="open-logs" class="quiet-button" type="button" hidden>Abrir pasta de logs</button>
+        <details id="diagnostics-panel" class="diagnostics">
+          <summary>Diagnóstico</summary>
+          <dl class="connection-details">
+            <div><dt>Túnel</dt><dd id="diag-tunnel">—</dd></div>
+            <div><dt>Transporte</dt><dd id="diag-transport">—</dd></div>
+            <div><dt>RTT</dt><dd id="diag-rtt">indisponível</dd></div>
+            <div><dt>Health check</dt><dd id="diag-health">—</dd></div>
+            <div><dt>Deltas</dt><dd id="diag-deltas">0</dd></div>
+            <div><dt>Delta médio</dt><dd id="diag-delta-avg">0 B</dd></div>
+            <div><dt>Snapshots</dt><dd id="diag-snapshots">0</dd></div>
+            <div><dt>Último snapshot</dt><dd id="diag-snapshot-last">0 B</dd></div>
+            <div><dt>Falhas recentes</dt><dd id="diag-failures">0</dd></div>
+            <div><dt>Logger</dt><dd id="diag-logger">—</dd></div>
+          </dl>
+        </details>
       </aside>
     </section>
 

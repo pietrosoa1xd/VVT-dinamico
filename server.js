@@ -11,6 +11,7 @@ const { TunnelManager } = require('./lib/tunnel');
 const { clientIpFrom } = require('./lib/client-ip');
 const { createJoinFailureLimiter } = require('./lib/join-limiter');
 const { createCompressionMiddleware } = require('./lib/compress');
+const { createMetrics } = require('./lib/metrics');
 const {
   assetIdFor, dataUrlFromBytes, parseDataUrl, signAssetToken, verifyAssetToken,
 } = require('./lib/asset-access');
@@ -43,7 +44,7 @@ const {
 const {
   MAX_WALLS, blockingSegments, doorSweepHitsToken, subtractSegment, tokenFootprintHitsWall, tokenPathHitsWall, validateWall,
 } = require('./lib/walls');
-const { MAX_ARCHIVE_BYTES, createAcm, parseAcm } = require('./lib/acm');
+const { MAX_ARCHIVE_BYTES } = require('./lib/acm');
 const { createAcmWorkerRunner } = require('./lib/acm-worker-runner');
 const {
   AMBIENT_MODES,
@@ -198,6 +199,7 @@ httpServer.headersTimeout = 66_000;
   const joinFailures = createJoinFailureLimiter();
   // Signs per-member asset URLs. The HTTP route re-checks live visibility.
   const assetSecret = crypto.randomBytes(32);
+  const metrics = createMetrics();
   // ACM ZIP work runs off the main thread; one task at a time bounds memory.
   const acmWorkers = createAcmWorkerRunner({ maxConcurrent: 1 });
   const clientIp = (socket) => clientIpFrom({
@@ -214,6 +216,7 @@ httpServer.headersTimeout = 66_000;
     spawnProcess: cloudflaredSpawn,
     onChange: () => {
       const state = tunnel.getState();
+      metrics.tunnel(state);
       logger?.info('tunnel', 'state', {
         provider: state.provider,
         status: state.status,
@@ -332,6 +335,8 @@ httpServer.headersTimeout = 66_000;
         restartAttempts: tunnelState.restartAttempts,
       },
       iceServers: iceServers(),
+      metricas: metrics.summary(),
+      logs: logger?.state() ?? null,
     };
   }
 
@@ -465,14 +470,28 @@ httpServer.headersTimeout = 66_000;
   } = {}) {
     // One broadcast = one revision, whether it is a full snapshot or a delta.
     nextRevision(room);
+    const startedAt = Date.now();
+    let firstState = null;
     for (const member of room.members.values()) {
       if (member.memberId === exceptMemberId) continue;
       const session = sessions.get(member.sessionToken);
       if (!session?.activeSocketId) continue;
-      io.sockets.sockets.get(session.activeSocketId)?.emit('sala:estado', snapshot(room, member.memberId, {
+      const memberState = snapshot(room, member.memberId, {
         includeBackground, includeTokenImages, includeWalls, includeCharacterImages, includeHandoutImages,
         includeMessages, includeFog,
-      }));
+      });
+      if (!firstState) firstState = memberState;
+      io.sockets.sockets.get(session.activeSocketId)?.emit('sala:estado', memberState);
+    }
+    if (firstState) {
+      metrics.snapshot({
+        bytes: Buffer.byteLength(JSON.stringify(firstState)),
+        durationMs: Date.now() - startedAt,
+        tokens: firstState.tokens.length,
+        characters: firstState.characters.length,
+        fog: Object.hasOwn(firstState, 'fog'),
+        messages: Object.hasOwn(firstState, 'mensagens'),
+      });
     }
   }
 
@@ -875,11 +894,14 @@ httpServer.headersTimeout = 66_000;
   function register(socket, eventName, handler) {
     socket.on(eventName, async (...args) => {
       const ack = typeof args.at(-1) === 'function' ? args.pop() : null;
+      const startedAt = Date.now();
       try {
         if (!limiter.allow(`events:${socket.id}`, 120, 1000)) throw new Error('Muitos eventos em pouco tempo.');
         const result = await handler(...args);
+        if (eventName === 'token:mover') metrics.movement({ accepted: true, durationMs: Date.now() - startedAt });
         ack?.({ ok: true, ...(result || {}) });
       } catch (error) {
+        if (eventName === 'token:mover') metrics.movement({ accepted: false, durationMs: Date.now() - startedAt });
         ack?.(publicError(error));
       }
     });
@@ -1099,11 +1121,13 @@ httpServer.headersTimeout = 66_000;
           moves: changes.map((change) => ({ id: change.id, x: change.after.x, y: change.after.y })),
           hist: { canUndo: room.editHistory.past.length > 0, canRedo: room.editHistory.future.length > 0 },
         };
+        const deltaBytes = Buffer.byteLength(JSON.stringify(delta));
         io.to(room.id).emit('tokens:delta', delta);
         logger?.aggregate('tokens:delta', {
-          bytes: Buffer.byteLength(JSON.stringify(delta)),
-          durationMs: Date.now() - moveStartedAt,
-          tokens: changes.length,
+          bytes: deltaBytes, durationMs: Date.now() - moveStartedAt, tokens: changes.length,
+        });
+        metrics.delta({
+          bytes: deltaBytes, durationMs: Date.now() - moveStartedAt, tokens: changes.length, rev,
         });
         if (pushed) io.to(room.id).emit('token:empurrado', pushed);
       }
@@ -1230,10 +1254,13 @@ httpServer.headersTimeout = 66_000;
     register(socket, 'sala:sincronizar', async () => {
       const { room, session } = roomForSocket(socket);
       if (!limiter.allow(`sync:${session.memberId}`, 20, 10_000)) throw new Error('Muitas sincronizações. Aguarde um pouco.');
+      metrics.sync();
       // Authoritative recovery for a revision gap. The background is omitted
       // because the client already has it; everything else is complete.
       return { rev: room.rev, state: snapshot(room, session.memberId, { includeBackground: false }) };
     });
+
+    register(socket, 'diagnostico:ping', async () => ({ at: Date.now() }));
 
     register(socket, 'mapa:modo', async (payload = {}) => {
       const { room, session } = roomForSocket(socket);
@@ -2071,12 +2098,11 @@ httpServer.headersTimeout = 66_000;
         roomImageBytes(room);
         throw error;
       }
-      // Remoção do mapa + cópia no inventário na mesma operação síncrona.
-      for (const instance of instances) room.handoutInstances.delete(instance.id);
-      room.handoutRevision += 1;
+      // Guardar é uma cópia: a instância permanece no mapa, como compartilhar
+      // não consome o item do inventário. Somente o personagem foi alterado.
       room.characterRevision += 1;
-      broadcastRoom(room, { includeCharacterImages: true, includeHandoutImages: true });
-      return { characterId: character.id, items: inventory.length, removed: instances.length };
+      broadcastRoom(room, { includeCharacterImages: true });
+      return { characterId: character.id, items: inventory.length };
     });
 
     register(socket, 'handout:compartilhar', async (payload = {}) => {
@@ -2343,15 +2369,10 @@ httpServer.headersTimeout = 66_000;
     };
   }
 
-  function exportAcm(socketId) {
-    const socket = getSocket(socketId);
-    if (!socket) throw new Error('Conexão do Mestre inválida.');
-    const { room, session } = roomForSocket(socket);
-    requireMaster(session);
-    return createAcm(acmExportArgs(room));
-  }
-
-  async function exportAcmAsync(socketId) {
+  // The ACM worker is plain Node.js (worker_threads), independent of
+  // Electron: the same path serves the desktop app, `node server.js` and the
+  // automated tests.
+  async function exportAcm(socketId) {
     const socket = getSocket(socketId);
     if (!socket) throw new Error('Conexão do Mestre inválida.');
     const { room, session } = roomForSocket(socket);
@@ -2360,15 +2381,7 @@ httpServer.headersTimeout = 66_000;
     return Buffer.from(bytes);
   }
 
-  function importAcm(socketId, archive) {
-    const socket = getSocket(socketId);
-    if (!socket) throw new Error('Conexão do Mestre inválida.');
-    const { room, session } = roomForSocket(socket);
-    requireMaster(session);
-    return applyRestoredAcm(room, session, parseAcm(archive));
-  }
-
-  async function importAcmAsync(socketId, archive) {
+  async function importAcm(socketId, archive) {
     const socket = getSocket(socketId);
     if (!socket) throw new Error('Conexão do Mestre inválida.');
     const { room, session } = roomForSocket(socket);
@@ -2518,9 +2531,7 @@ httpServer.headersTimeout = 66_000;
     issueHostTicket,
     getSocket,
     exportAcm,
-    exportAcmAsync,
     importAcm,
-    importAcmAsync,
     getConnectionInfo: connectionInfo,
     startTunnel: () => tunnel.start(),
     stopTunnel: () => tunnel.stop(),

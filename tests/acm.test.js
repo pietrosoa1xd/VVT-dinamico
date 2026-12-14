@@ -132,7 +132,7 @@ test('ACM salva e restaura fundo, imagens, tokens, posições, grade e botões s
   await emit(master, 'paredes:atualizar', { id: door.wallId, hinge: 'end', openDirection: -1, openAngle: 120, autoOpen: true });
   await emit(master, 'portas:interativas', { enabled: true });
 
-  const archive = server.exportAcm(master.id);
+  const archive = await server.exportAcm(master.id);
   const files = unzipSync(archive);
   const mesa = JSON.parse(Buffer.from(files['mesa.json']).toString('utf8'));
   assert.equal(mesa.version, 12);
@@ -190,7 +190,7 @@ test('ACM salva e restaura fundo, imagens, tokens, posições, grade e botões s
     };
     player.on('sala:estado', handler);
   });
-  const state = server.importAcm(master.id, archive);
+  const state = await server.importAcm(master.id, archive);
   assert.equal(state.snapToGrid, false);
   assert.equal(state.gridSpacing, 72);
   assert.equal(room.gridSpacing, 72);
@@ -238,14 +238,14 @@ test('ACM inválido ou corrompido é rejeitado antes de substituir o estado atua
   const { socket: master, room: createdRoom } = await createMaster(server);
   const room = server.rooms.get(createdRoom.roomId);
   const token = await emit(master, 'token:add', { name: 'Atual', x: 3, y: 4, color: '#33aa77' });
-  const archive = server.exportAcm(master.id);
+  const archive = await server.exportAcm(master.id);
   const before = { tokens: [...room.tokens.values()].map((item) => ({ ...item })), background: room.background, snapToGrid: room.snapToGrid };
-  assert.throws(() => server.importAcm(master.id, Buffer.from('not a zip')), /ACM|inválido|corrompido/u);
+  await assert.rejects(server.importAcm(master.id, Buffer.from('not a zip')), /ACM|inválido|corrompido/u);
   const corrupt = Buffer.from(archive);
   const end = corrupt.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
   const centralOffset = corrupt.readUInt32LE(end + 16);
   corrupt[centralOffset + 16] ^= 0xff;
-  assert.throws(() => server.importAcm(master.id, corrupt), /corrompido|inválido/u);
+  await assert.rejects(server.importAcm(master.id, corrupt), /corrompido|inválido/u);
   assert.deepEqual([...room.tokens.values()], before.tokens);
   assert.equal(room.background, before.background);
   assert.equal(room.snapToGrid, before.snapToGrid);
@@ -261,11 +261,11 @@ test('ACM v4 com visão inválida é rejeitado sem substituir a sala atual', asy
   await emit(master, 'visao:configurar', { fogEnabled: true, mistEnabled: true, fogColor: '#123456', fogOpacity: 0.6, mistOpacity: 0.5 });
   await emit(master, 'visao:fog:pintar', { x: 7, y: 8, hidden: true });
   const previous = { token: { ...room.tokens.get(token.tokenId) }, fog: { ...room.fog }, mistEnabled: room.mistEnabled, mistOpacity: room.mistOpacity };
-  const entries = unzipSync(server.exportAcm(master.id));
+  const entries = unzipSync(await server.exportAcm(master.id));
   const mesa = JSON.parse(Buffer.from(entries['mesa.json']).toString('utf8'));
   mesa.vision.hiddenMask = 'AAAA';
   entries['mesa.json'] = strToU8(JSON.stringify(mesa));
-  assert.throws(() => server.importAcm(master.id, zipSync(entries)), /máscara|inválida/u);
+  await assert.rejects(server.importAcm(master.id, zipSync(entries)), /máscara|inválida/u);
   assert.deepEqual(room.tokens.get(token.tokenId), previous.token);
   assert.deepEqual(room.fog, previous.fog);
   assert.equal(room.mistEnabled, previous.mistEnabled);
@@ -336,12 +336,12 @@ test('importar ACM v1 preserva compatibilidade e exporta a próxima gravação e
     })),
     'metadata.json': strToU8(JSON.stringify({ format: 'ACM', version: 1, exportedAt: new Date().toISOString() })),
   });
-  const state = server.importAcm(master.id, old);
+  const state = await server.importAcm(master.id, old);
   assert.equal(state.fog.enabled, false);
   assert.equal(state.mistEnabled, false);
   assert.equal(state.mistOpacity, 0.3);
   assert.equal(state.tokens[0].locked, false);
-  const upgraded = unzipSync(server.exportAcm(master.id));
+  const upgraded = unzipSync(await server.exportAcm(master.id));
   assert.equal(JSON.parse(Buffer.from(upgraded['mesa.json']).toString('utf8')).version, 12);
   master.close();
   assert.equal(server.rooms.get(room.roomId).tokens.get('0123456789abcdef').lantern, false);
@@ -462,7 +462,7 @@ test('ACM salva e restaura personagens, fichas e configuração', async (t) => {
   const placed = await emit(player, 'personagem:token', { characterId: character.characterId, action: 'place', x: 40, y: 40 });
   assert.equal(placed.ok, true);
   assert.equal((await emit(master, 'personagem:config', { allowPlayerCreate: false })).ok, true);
-  const state = server.importAcm(master.id, server.exportAcm(master.id));
+  const state = await server.importAcm(master.id, await server.exportAcm(master.id));
   assert.equal(state.characters.length, 1);
   assert.equal(state.characters[0].name, 'Aria');
   assert.equal(state.characters[0].fields[0].value, 3);
@@ -529,9 +529,9 @@ test('apenas o Mestre pode exportar ou importar ACM', async (t) => {
   const server = await startTestServer(t);
   const { socket: master, room } = await createMaster(server);
   const { socket: player } = await joinRoom(server, room.roomId, 'Jogador');
-  const archive = server.exportAcm(master.id);
-  assert.throws(() => server.exportAcm(player.id), /Mestre/u);
-  assert.throws(() => server.importAcm(player.id, archive), /Mestre/u);
+  const archive = await server.exportAcm(master.id);
+  await assert.rejects(server.exportAcm(player.id), /Mestre/u);
+  await assert.rejects(server.importAcm(player.id, archive), /Mestre/u);
   master.close();
   player.close();
 });

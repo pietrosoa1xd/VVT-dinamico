@@ -97,7 +97,7 @@ ipcMain.handle('vtt:save-acm', async (event, socketId) => {
 
   assertMainWindow(event.sender);
   if (typeof socketId !== 'string') throw new Error('Conexão do Mestre inválida.');
-  const archive = await server.exportAcmAsync(socketId);
+  const archive = await server.exportAcm(socketId);
   const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
     title: 'Salvar Mesa',
     defaultPath: 'Mesa.acm',
@@ -124,7 +124,7 @@ ipcMain.handle('vtt:load-acm', async (event, socketId) => {
   const info = await fs.stat(filePath);
   if (!info.isFile() || info.size > MAX_ARCHIVE_BYTES) throw new Error('O arquivo ACM excede 100 MiB.');
   const archive = await fs.readFile(filePath);
-  const state = await server.importAcmAsync(socketId, archive);
+  const state = await server.importAcm(socketId, archive);
   return { loaded: true, fileName: path.basename(filePath), state };
 });
 

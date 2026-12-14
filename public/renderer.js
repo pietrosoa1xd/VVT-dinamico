@@ -278,6 +278,7 @@ function updateConnection(info) {
     dot.className = `status-dot${isOnline ? '' : isDegraded || isStarting ? ' warn' : ' muted'}`;
     status.append(dot, document.createTextNode(` ${tunnelLabel}`));
   }
+  renderDiagnostics();
   if (desktop && roomState?.mestre?.memberId === roomState.meuMemberId) {
     const tunnelButton = byId('tunnel-toggle');
     tunnelButton.hidden = false;
@@ -4207,7 +4208,63 @@ function updateTransportBadge() {
   if (!socket.connected) return;
   const transport = connectionStatus.transportName(socket.io?.engine?.transport?.name);
   setConnectionBadge(transport ? `Conectado · ${transport}` : 'Conectado', true);
+  renderDiagnostics();
 }
+
+let measuredRtt = null;
+let diagnosticsTimer = null;
+
+function renderDiagnostics() {
+  if (!byId('diag-tunnel')) return;
+  const tunnelState = connectionInfo?.statusTunel || {};
+  const data = connectionInfo?.metricas;
+  const transport = connectionStatus.transportName(socket.io?.engine?.transport?.name) || 'conectando';
+  byId('diag-tunnel').textContent = `${tunnelState.provider || '—'} · ${tunnelState.status || '—'}`;
+  byId('diag-transport').textContent = transport;
+  // Only a real measured round trip is shown; never an estimated value.
+  byId('diag-rtt').textContent = measuredRtt === null ? 'indisponível' : `${measuredRtt} ms (medido)`;
+  byId('diag-health').textContent = tunnelState.lastCheckAt
+    ? new Intl.DateTimeFormat('pt-BR', { hour: '2-digit', minute: '2-digit', second: '2-digit' }).format(new Date(tunnelState.lastCheckAt))
+    : '—';
+  byId('diag-deltas').textContent = String(data?.deltas?.count ?? 0);
+  byId('diag-delta-avg').textContent = `${data?.deltas?.avgBytes ?? 0} B`;
+  byId('diag-snapshots').textContent = String(data?.snapshots?.count ?? 0);
+  byId('diag-snapshot-last').textContent = `${data?.snapshots?.last?.bytes ?? 0} B`;
+  byId('diag-failures').textContent = String((tunnelState.consecutiveFailures || 0) + (data?.transportFailures || 0));
+  const logs = connectionInfo?.logs;
+  byId('diag-logger').textContent = logs
+    ? (logs.enabled ? `ativo · ${logs.directory}` : `inativo${logs.error ? ` · ${logs.error}` : ''}`)
+    : 'indisponível';
+}
+
+async function measureRoundTrip() {
+  if (!socket.connected) {
+    measuredRtt = null;
+    renderDiagnostics();
+    return;
+  }
+  const startedAt = performance.now();
+  try {
+    await emitAck('diagnostico:ping', {}, { timeoutMs: 5000 });
+    measuredRtt = Math.round(performance.now() - startedAt);
+  } catch {
+    measuredRtt = null;
+  }
+  renderDiagnostics();
+}
+
+byId('diagnostics-panel').addEventListener('toggle', (event) => {
+  clearInterval(diagnosticsTimer);
+  diagnosticsTimer = null;
+  if (!event.target.open) return;
+  // On-demand refresh: only while the panel is open, never per movement.
+  void refreshConnection().then(renderDiagnostics);
+  void measureRoundTrip();
+  diagnosticsTimer = setInterval(() => {
+    void refreshConnection();
+    void measureRoundTrip();
+  }, 10_000);
+});
 
 socket.on('connect', () => {
   clearTimeout(sessionReconnectTimer);

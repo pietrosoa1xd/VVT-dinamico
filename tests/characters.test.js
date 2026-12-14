@@ -187,6 +187,7 @@ test('handouts: biblioteca privada, instância no mapa, cópia no inventário e 
   assert.equal(stored.type, 'document');
   assert.equal(stored.handoutId, handout.handoutId);
   assert.equal(stored.image, PNG);
+  assert.equal(roomState.handoutInstances.size, 1, 'guardar não remove a instância do mapa');
 
   assert.equal((await emit(master, 'handout:instancia:remover', { instanceId: instance.instanceId })).ok, true);
   assert.equal(roomState.handoutInstances.size, 0);
@@ -232,6 +233,10 @@ test('limite de imagens usa referências reais: inventário vazio não consome e
   await emit(ana, 'personagem:atualizar', { characterId: character.characterId, inventory: [{ name: 'Corda', quantity: 1 }] });
   assert.equal(roomState.characterImageBytes, 0, 'item sem imagem não consome');
   const handout = await emit(master, 'handout:criar', { name: 'Pista', image: PNG });
+  // Players may only store a handout that is available on the map (or presented).
+  assert.equal((await emit(master, 'handout:instancia:criar', {
+    handoutId: handout.handoutId, x: 20, y: 20, width: 4, height: 4,
+  })).ok, true);
   await emit(ana, 'handout:guardar', { handoutId: handout.handoutId, characterId: character.characterId });
   const withImage = roomState.characterImageBytes;
   assert.ok(withImage > 0);
@@ -268,7 +273,7 @@ test('personagem duplicado mantém imagem independente e persiste no ACM', async
   await emit(master, 'personagem:remover', { characterId: original.characterId });
   assert.equal(roomState.characters.get(copy.characterId).image, PNG);
 
-  const archive = server.exportAcm(master.id);
+  const archive = await server.exportAcm(master.id);
   const restored = require('../lib/acm').parseAcm(archive);
   assert.equal(restored.characters.find((character) => character.id === copy.characterId).image, PNG);
   master.close();
