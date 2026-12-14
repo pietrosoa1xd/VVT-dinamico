@@ -4,6 +4,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createMaster, emit, joinRoom, startTestServer } = require('./helpers');
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 test('sinalização WebRTC é encaminhada apenas entre participantes autorizados na voz', async (t) => {
   const server = await startTestServer(t);
   const { socket: master, room } = await createMaster(server);
@@ -38,8 +40,50 @@ test('sinalização WebRTC é encaminhada apenas entre participantes autorizados
   outsider.close();
 });
 
-test('sair da voz e desconectar limpam o estado de participantes', async (t) => {
+test('estado de fala usa voz:estado e não gera snapshot completo', async (t) => {
   const server = await startTestServer(t);
+  const { socket: master, room } = await createMaster(server);
+  const { socket: player, result } = await joinRoom(server, room.roomId, 'Jogador');
+  await emit(player, 'voz:entrar');
+  const states = [];
+  const voiceEvents = [];
+  master.on('sala:estado', (state) => states.push(state));
+  master.on('voz:estado', (voiceEvent) => voiceEvents.push(voiceEvent));
+  await emit(player, 'voz:falando', { speaking: true });
+  await sleep(50);
+  assert.deepEqual(voiceEvents, [{ memberId: result.state.meuMemberId, speaking: true }]);
+  assert.equal(states.length, 0, 'mudança de fala não transmite a sala');
+
+  // The server uses the sender's identity and ignores a claimed memberId.
+  await emit(player, 'voz:falando', { speaking: false, memberId: master.id });
+  await sleep(50);
+  assert.equal(voiceEvents.at(-1).memberId, result.state.meuMemberId);
+  assert.equal(voiceEvents.at(-1).speaking, false);
+  master.close();
+  player.close();
+});
+
+test('snapshot inicial traz o estado de fala e a desconexão o limpa', async (t) => {
+  const server = await startTestServer(t, { disconnectGraceMs: 60 });
+  const { socket: master, room } = await createMaster(server);
+  const { socket: player, result } = await joinRoom(server, room.roomId, 'Jogador');
+  await emit(player, 'voz:entrar');
+  await emit(player, 'voz:falando', { speaking: true });
+  const late = await joinRoom(server, room.roomId, 'Tardio');
+  assert.equal(late.result.state.members.find((member) => member.memberId === result.state.meuMemberId).speaking, true);
+
+  player.disconnect();
+  await sleep(140);
+  assert.equal(server.rooms.get(room.roomId).voiceMembers.has(result.state.meuMemberId), false);
+  const sync = await emit(master, 'sala:sincronizar', {});
+  assert.equal(sync.state.members.find((member) => member.memberId === result.state.meuMemberId).speaking, false);
+  master.close();
+  late.socket.close();
+});
+
+test('sair da voz e desconectar limpam o estado de participantes', async (t) => {
+  // Short grace so the delayed disconnect cleanup is exercised quickly.
+  const server = await startTestServer(t, { disconnectGraceMs: 100 });
   const { socket: master, room } = await createMaster(server);
   const { socket: player, result } = await joinRoom(server, room.roomId, 'Jogador');
   await emit(player, 'voz:entrar');

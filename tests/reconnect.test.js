@@ -35,68 +35,59 @@ test('reconecta a mesma sessão e preserva identidade e sala', async (t) => {
   reconnected.close();
 });
 
-test('identifica a recusa temporária de sessão ativa para permitir nova tentativa segura', async (t) => {
+test('a sessão mais recente assume a conexão antiga sem esperar timeout', async (t) => {
   const server = await startTestServer(t);
   const { socket: master, room } = await createMaster(server);
   const { socket: player, result } = await joinRoom(server, room.roomId, 'Explorador');
+  const replaced = new Promise((resolve) => player.once('sessao:substituida', resolve));
   const retry = io(`http://127.0.0.1:${server.port}`, {
     autoConnect: false,
     reconnection: false,
     auth: { sessionToken: result.sessionToken },
   });
-
-  const denied = new Promise((resolve, reject) => {
-    retry.once('connect_error', resolve);
-    retry.once('connect', () => reject(new Error('A sessão ativa foi assumida por uma segunda conexão.')));
-  });
-  retry.connect();
-  const error = await denied;
-  assert.equal(error.data.code, 'SESSION_ALREADY_ACTIVE');
-  assert.equal(retry.active, false);
-
-  player.close();
-  await new Promise((resolve) => setTimeout(resolve, 80));
   const recoveredState = new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('A sessão não foi recuperada após a conexão antiga sair.')), 1500);
+    const timer = setTimeout(() => reject(new Error('A sessão não foi assumida pela conexão nova.')), 1500);
     retry.once('sala:estado', (state) => { clearTimeout(timer); resolve(state); });
   });
-  retry.connect();
+  await new Promise((resolve, reject) => {
+    retry.once('connect', resolve);
+    retry.once('connect_error', reject);
+    retry.connect();
+  });
   const state = await recoveredState;
   assert.equal(state.meuMemberId, result.state.meuMemberId);
   assert.equal(state.id, room.roomId);
+  assert.ok(await replaced, 'socket antigo foi avisado');
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(player.connected, false, 'socket antigo foi desconectado');
 
   master.close();
   retry.close();
 });
 
-test('repete uma entrada cujo ACK se perdeu sem duplicar membro nem assumir sessão ativa', async (t) => {
+test('repete uma entrada cujo ACK se perdeu sem duplicar membro e assume a conexão antiga', async (t) => {
   const server = await startTestServer(t);
   const { socket: master, room } = await createMaster(server, 'Mestre', 'Senha da mesa');
   const requestId = 'a'.repeat(64);
   const first = await connect(server);
-  const firstState = new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('A entrada não foi processada.')), 1500);
-    first.once('sala:estado', (state) => { clearTimeout(timer); resolve(state); });
-  });
+  // Simulate a lost ACK: the request is processed but the response is dropped.
   first.emit('sala:entrar', { roomId: room.roomId, name: 'Explorador', password: 'Senha da mesa', joinRequestId: requestId });
-  const initialState = await firstState;
-  const session = [...server.sessions.values()].find((value) => value.joinRequestId === requestId);
-  assert.ok(session);
+  let session = null;
+  for (let attempt = 0; attempt < 100 && !session; attempt += 1) {
+    session = [...server.sessions.values()].find((value) => value.joinRequestId === requestId) || null;
+    if (!session) await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.ok(session, 'a entrada foi processada no servidor');
 
   const retry = await connect(server);
-  const rejected = await new Promise((resolve) => {
-    retry.emit('sala:entrar', { roomId: room.roomId, name: 'Explorador', joinRequestId: requestId }, resolve);
-  });
-  assert.equal(rejected.code, 'SESSION_ALREADY_ACTIVE');
-
-  first.close();
-  await new Promise((resolve) => setTimeout(resolve, 80));
   const recovered = await new Promise((resolve) => {
     retry.emit('sala:entrar', { roomId: room.roomId, name: 'Explorador', joinRequestId: requestId }, resolve);
   });
   assert.equal(recovered.ok, true);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(first.connected, false, 'a conexão antiga foi substituída');
   assert.equal(recovered.sessionToken, session.sessionToken);
-  assert.equal(recovered.state.meuMemberId, initialState.meuMemberId);
+  assert.equal(recovered.state.meuMemberId, session.memberId);
   assert.equal(server.rooms.get(room.roomId).members.size, 2);
 
   master.close();

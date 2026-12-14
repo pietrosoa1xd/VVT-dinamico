@@ -8,13 +8,18 @@ const path = require('node:path');
 const express = require('express');
 const { Server } = require('socket.io');
 const { TunnelManager } = require('./lib/tunnel');
-const { cellPoint } = require('./lib/board-camera');
+const { clientIpFrom } = require('./lib/client-ip');
+const { createJoinFailureLimiter } = require('./lib/join-limiter');
+const { createCompressionMiddleware } = require('./lib/compress');
+const {
+  assetIdFor, dataUrlFromBytes, parseDataUrl, signAssetToken, verifyAssetToken,
+} = require('./lib/asset-access');
+const { CELL_SIZE, MAX_CELL, MAX_GRID_SPACING, MIN_GRID_SPACING, cellPoint } = require('./lib/board-camera');
 const { createFogMask, paintFogCells } = require('./lib/vision');
 const { tokensOverlap } = require('./lib/token-collision');
 const { createTravelCheck, firstTokenContact, maxTravel, pushDistance, resolveMove } = require('./lib/movement');
 const {
   MAX_CHARACTERS,
-  MAX_CHARACTER_IMAGE_BYTES_PER_ROOM,
   characterVisibleTo,
   defaultFields,
   validateCharacterDiceButtons,
@@ -28,7 +33,6 @@ const {
 } = require('./lib/character');
 const {
   MAX_HANDOUTS,
-  MAX_HANDOUT_IMAGE_BYTES_PER_ROOM,
   MAX_HANDOUT_INSTANCES,
   imageBytes: handoutImageBytes,
   validateHandoutImage,
@@ -39,13 +43,16 @@ const {
 const {
   MAX_WALLS, blockingSegments, doorSweepHitsToken, subtractSegment, tokenFootprintHitsWall, tokenPathHitsWall, validateWall,
 } = require('./lib/walls');
-const { createAcm, parseAcm } = require('./lib/acm');
+const { MAX_ARCHIVE_BYTES, createAcm, parseAcm } = require('./lib/acm');
+const { createAcmWorkerRunner } = require('./lib/acm-worker-runner');
 const {
   AMBIENT_MODES,
   AMBIENT_PRESETS,
   parseDice,
   rollDice,
+  MAX_ROOM_IMAGE_BYTES,
   MAX_TOKEN_IMAGE_BYTES,
+  uniqueImageBytes,
   validateColor,
   validateCoordinates,
   validateImageDataUrl,
@@ -70,7 +77,6 @@ const MAX_ROOMS = 100;
 const MAX_MEMBERS = 32;
 const MAX_TOKENS = 100;
 const MAX_MESSAGES = 100;
-const MAX_TOKEN_IMAGE_BYTES_PER_ROOM = 2 * 1024 * 1024;
 const MAX_VOICE_MEMBERS = 8;
 const MAX_SOCKET_PAYLOAD = 32 * 1024 * 1024;
 const MAX_DICE_BUTTONS = 30;
@@ -174,13 +180,30 @@ function validateVoiceSignal(value) {
   throw new Error('Sinal WebRTC inválido.');
 }
 
-async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs, onConnectionInfo, cloudflaredSpawn } = {}) {
+async function createVttServer({
+  port = 3000, host = '0.0.0.0', tunnelTimeoutMs, onConnectionInfo, cloudflaredSpawn,
+  disconnectGraceMs = 9000, logger = null,
+} = {}) {
   const app = express();
   const httpServer = http.createServer(app);
+// Keep-alive must outlive Socket.IO polling pauses and local tunnel hops,
+// while staying below typical proxy limits. headersTimeout > keepAliveTimeout
+// is required by Node.
+httpServer.keepAliveTimeout = 65_000;
+httpServer.headersTimeout = 66_000;
   const rooms = new Map();
   const sessions = new Map();
   const hostTickets = new Map();
   const limiter = new RateLimiter();
+  const joinFailures = createJoinFailureLimiter();
+  // Signs per-member asset URLs. The HTTP route re-checks live visibility.
+  const assetSecret = crypto.randomBytes(32);
+  // ACM ZIP work runs off the main thread; one task at a time bounds memory.
+  const acmWorkers = createAcmWorkerRunner({ maxConcurrent: 1 });
+  const clientIp = (socket) => clientIpFrom({
+    peer: socket.handshake.address,
+    headers: socket.handshake.headers,
+  });
   let actualPort = null;
   let localIp = null;
   let closing = false;
@@ -189,7 +212,20 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
     port: 0,
     cloudflaredTimeoutMs: tunnelTimeoutMs,
     spawnProcess: cloudflaredSpawn,
-    onChange: () => onConnectionInfo?.(connectionInfo()),
+    onChange: () => {
+      const state = tunnel.getState();
+      logger?.info('tunnel', 'state', {
+        provider: state.provider,
+        status: state.status,
+        consecutiveFailures: state.consecutiveFailures,
+        restartAttempts: state.restartAttempts,
+        // Never log the full public URL; a digest is enough to correlate changes.
+        linkDigest: state.url ? crypto.createHash('sha256').update(state.url).digest('hex').slice(0, 12) : null,
+        providerChangedAt: state.providerChangedAt,
+        urlChangedAt: state.urlChangedAt,
+      });
+      onConnectionInfo?.(connectionInfo());
+    },
   });
 
   app.disable('x-powered-by');
@@ -200,18 +236,54 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
     response.setHeader('Permissions-Policy', 'camera=(), microphone=(self), geolocation=()');
     next();
   });
+  app.use(createCompressionMiddleware());
   app.get('/api/status', (_request, response) => {
     response.setHeader('Cache-Control', 'no-store');
     response.json(connectionInfo());
   });
-  app.get('/board-camera.js', (_request, response) => response.sendFile(path.join(__dirname, 'lib', 'board-camera.js')));
-  app.get('/invite-url.js', (_request, response) => response.sendFile(path.join(__dirname, 'lib', 'invite-url.js')));
-  app.get('/vision.js', (_request, response) => response.sendFile(path.join(__dirname, 'lib', 'vision.js')));
-  app.get('/walls.js', (_request, response) => response.sendFile(path.join(__dirname, 'lib', 'walls.js')));
-  app.get('/movement.js', (_request, response) => response.sendFile(path.join(__dirname, 'lib', 'movement.js')));
-  app.get('/editor-shortcuts.js', (_request, response) => response.sendFile(path.join(__dirname, 'lib', 'editor-shortcuts.js')));
-  app.get('/token-render.js', (_request, response) => response.sendFile(path.join(__dirname, 'lib', 'token-render.js')));
-  app.use(express.static(PUBLIC_DIR, { dotfiles: 'deny', index: 'index.html', fallthrough: true }));
+  app.get('/assets/:roomId/:assetId', (request, response) => {
+    const notFound = () => response.status(404).type('text/plain').send('Asset não encontrado.');
+    const room = rooms.get(String(request.params.roomId || '').toUpperCase());
+    const assetId = String(request.params.assetId || '');
+    const memberId = String(request.query.member || '');
+    const token = String(request.query.token || '');
+    if (!room || !/^[a-f0-9]{64}$/u.test(assetId) || !/^[a-f0-9]{16}$/u.test(memberId)
+      || !verifyAssetToken({ secret: assetSecret, roomId: room.id, assetId, memberId, token })) return notFound();
+    const member = room.members.get(memberId);
+    if (!member) return notFound();
+    syncAssets(room);
+    const asset = room.assets.get(assetId);
+    if (!asset || !assetVisibleTo(room, assetId, memberId, member.role)) return notFound();
+    const etag = `"${asset.id}"`;
+    response.setHeader('Cache-Control', 'private, no-cache');
+    response.setHeader('ETag', etag);
+    response.setHeader('X-Content-Type-Options', 'nosniff');
+    if (request.headers['if-none-match'] === etag) {
+      response.status(304).end();
+      return;
+    }
+    response.type(asset.mime).send(asset.bytes);
+  });
+  // Browser helper modules are stable but not content-hashed: a short cache
+  // with revalidation avoids pinning clients to an old renderer release.
+  const serveLib = (file) => (_request, response) => response.sendFile(
+    path.join(__dirname, 'lib', file), { maxAge: '10m' },
+  );
+  for (const file of [
+    'board-camera.js', 'map-controls.js', 'ruler.js', 'state-merge.js', 'rev-sequence.js',
+    'join-policy.js', 'connection-status.js', 'invite-url.js', 'vision.js', 'walls.js',
+    'movement.js', 'editor-shortcuts.js', 'token-render.js', 'voice-activity.js',
+  ]) app.get(`/${file}`, serveLib(file));
+  app.use(express.static(PUBLIC_DIR, {
+    dotfiles: 'deny',
+    index: 'index.html',
+    fallthrough: true,
+    setHeaders: (response, filePath) => {
+      // HTML must revalidate so a new release is picked up; CSS/JS get a short
+      // cache. Assets use their own private/no-cache policy.
+      response.setHeader('Cache-Control', /\.html?$/iu.test(filePath) ? 'no-cache' : 'public, max-age=600');
+    },
+  }));
 
   const io = new Server(httpServer, {
     maxHttpBufferSize: MAX_SOCKET_PAYLOAD,
@@ -248,8 +320,17 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       ipLocal,
       porta: actualPort,
       linkLocal: actualPort ? `http://${ipLocal}:${actualPort}` : null,
-      linkPublico: tunnelState.status === 'online' ? tunnelState.url : null,
-      statusTunel: { status: tunnelState.status, provider: tunnelState.provider, error: tunnelState.error },
+      linkPublico: ['online', 'degraded'].includes(tunnelState.status) ? tunnelState.url : null,
+      statusTunel: {
+        status: tunnelState.status,
+        provider: tunnelState.provider,
+        error: tunnelState.error,
+        lastCheckAt: tunnelState.lastCheckAt,
+        consecutiveFailures: tunnelState.consecutiveFailures,
+        providerChangedAt: tunnelState.providerChangedAt,
+        urlChangedAt: tunnelState.urlChangedAt,
+        restartAttempts: tunnelState.restartAttempts,
+      },
       iceServers: iceServers(),
     };
   }
@@ -263,9 +344,17 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
     return session;
   }
 
-  function snapshot(room, memberId, { includeBackground = true, includeTokenImages = true, includeWalls = true, includeCharacterImages = true, includeHandoutImages = true } = {}) {
+  function snapshot(room, memberId, {
+    includeBackground = true, includeTokenImages = true, includeWalls = true,
+    includeCharacterImages = true, includeHandoutImages = true,
+    includeMessages = true, includeFog = true,
+  } = {}) {
+    const isMasterViewer = room.members.get(memberId)?.role === 'mestre';
+    syncAssets(room);
+    const imageUrl = (value) => assetUrlFor(room, memberId, value);
     const state = {
       id: room.id,
+      rev: room.rev,
       mestre: { memberId: room.masterMemberId, name: room.members.get(room.masterMemberId)?.name || room.masterName },
       members: [...room.members.values()].map(({ memberId: id, name, role, connected }) => ({
         memberId: id, name, role, connected,
@@ -281,44 +370,54 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
           systemId: character.systemId,
           visibility: character.visibility,
           fields: character.fields.map((field) => ({ ...field })),
-          inventory: character.inventory.map((item) => ({ ...item })),
+          inventory: character.inventory.map((item) => {
+            if (includeCharacterImages) return { ...item, image: imageUrl(item.image) };
+            // Omit the payload but tell the client whether it exists; the
+            // renderer merges the cached URL back by item id.
+            const { image, ...rest } = item;
+            return { ...rest, hasImage: Boolean(image) };
+          }),
           diceButtons: character.diceButtons.map((button) => ({ ...button })),
           tokenId: character.tokenId,
-          ...(includeCharacterImages ? { image: character.image } : {}),
+          ...(includeCharacterImages ? { image: imageUrl(character.image) } : {}),
           tokenConfig: { ...character.tokenConfig },
           updatedAt: character.updatedAt,
         })),
       characterConfig: { ...room.characterConfig },
       characterRevision: room.characterRevision,
-      handouts: room.members.get(memberId)?.role === 'mestre'
+      handouts: isMasterViewer
         ? [...room.handouts.values()].map((handout) => ({
           id: handout.id,
           name: handout.name,
           note: handout.note,
-          ...(includeHandoutImages ? { image: handout.image } : {}),
+          ...(includeHandoutImages ? { image: imageUrl(handout.image) } : {}),
           updatedAt: handout.updatedAt,
         }))
         : [],
       handoutAssets: (() => {
-        const ids = new Set([...room.handoutInstances.values()].map((instance) => instance.handoutId));
+        const visibleInstances = [...room.handoutInstances.values()]
+          .filter((instance) => isMasterViewer || !instance.hidden);
+        const ids = new Set(visibleInstances.map((instance) => instance.handoutId));
         if (room.presentedHandout) ids.add(room.presentedHandout.id);
         return [...ids].map((id) => {
           const handout = room.handouts.get(id);
           const presented = room.presentedHandout?.id === id ? room.presentedHandout : null;
-          const instance = [...room.handoutInstances.values()].find((item) => item.handoutId === id);
+          const instance = visibleInstances.find((item) => item.handoutId === id);
           const source = handout || presented || (instance?.image ? { name: instance.name || 'Handout', image: instance.image } : null);
           if (!source) return null;
-          return { id, name: source.name, ...(includeHandoutImages ? { image: source.image } : {}) };
+          return { id, name: source.name, ...(includeHandoutImages ? { image: imageUrl(source.image) } : {}) };
         }).filter(Boolean);
       })(),
-      handoutInstances: [...room.handoutInstances.values()].map(({ id, handoutId, x, y, width, height }) => (
-        { id, handoutId, x, y, width, height }
-      )),
+      handoutInstances: [...room.handoutInstances.values()]
+        .filter((instance) => isMasterViewer || !instance.hidden)
+        .map(({ id, handoutId, x, y, width, height, locked, hidden }) => (
+          { id, handoutId, x, y, width, height, locked: locked === true, hidden: hidden === true }
+        )),
       presentedHandout: room.presentedHandout
         ? {
           id: room.presentedHandout.id,
           name: room.presentedHandout.name,
-          ...(includeHandoutImages ? { image: room.presentedHandout.image } : {}),
+          ...(includeHandoutImages ? { image: imageUrl(room.presentedHandout.image) } : {}),
         }
         : null,
       handoutRevision: room.handoutRevision,
@@ -328,10 +427,11 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
         id, name, x, y, color, ownerId, ownerName, size,
         renderMode, rotation, flipX, opacity, showName, borderColor, borderWidth, locked, collision, lantern,
         lanternRadius, lanternAngle, mass,
-        ...(includeTokenImages ? { image: image || null } : {}),
+        ...(includeTokenImages ? { image: imageUrl(image) } : {}),
       })),
       snapToGrid: room.snapToGrid,
-      fog: { ...room.fog },
+      gridSpacing: room.gridSpacing,
+      ...(includeFog ? { fog: { ...room.fog } } : {}),
       mistEnabled: room.mistEnabled,
       mistOpacity: room.mistOpacity,
       ambient: { ...room.ambient },
@@ -342,22 +442,36 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       diceButtons: room.diceButtons.map((button) => ({ ...button })),
       diceMethod: room.members.get(memberId)?.diceMethod || 'escrita',
       voiceMembers: [...room.voiceMembers.keys()],
-      mensagens: room.messages,
+      ...(includeMessages ? { mensagens: room.messages } : {}),
       meuMemberId: memberId,
       memberRevision: room.memberRevision,
       messageRevision: room.messageRevision,
     };
-    if (includeBackground) state.fundo = room.background;
+    if (includeBackground) state.fundo = imageUrl(room.background);
     return state;
   }
 
-  function broadcastRoom(room, { includeBackground = false, includeTokenImages = false, exceptMemberId = null, includeWalls = false, includeCharacterImages = false, includeHandoutImages = false } = {}) {
+  function nextRevision(room) {
+    room.rev += 1;
+    return room.rev;
+  }
+
+  // Incremental broadcasts omit chat and Fog by default: the renderer keeps
+  // the previous copies. Events that actually change them pass the flag.
+  function broadcastRoom(room, {
+    includeBackground = false, includeTokenImages = false, exceptMemberId = null,
+    includeWalls = false, includeCharacterImages = false, includeHandoutImages = false,
+    includeMessages = false, includeFog = false,
+  } = {}) {
+    // One broadcast = one revision, whether it is a full snapshot or a delta.
+    nextRevision(room);
     for (const member of room.members.values()) {
       if (member.memberId === exceptMemberId) continue;
       const session = sessions.get(member.sessionToken);
       if (!session?.activeSocketId) continue;
       io.sockets.sockets.get(session.activeSocketId)?.emit('sala:estado', snapshot(room, member.memberId, {
         includeBackground, includeTokenImages, includeWalls, includeCharacterImages, includeHandoutImages,
+        includeMessages, includeFog,
       }));
     }
   }
@@ -374,7 +488,31 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
     if (session.role !== 'mestre') throw new Error('Apenas o Mestre pode realizar esta ação.');
   }
 
-  function attachSocket(socket, session) {
+  function clearDisconnectTimer(session) {
+    if (!session?.disconnectTimer) return;
+    clearTimeout(session.disconnectTimer);
+    session.disconnectTimer = null;
+  }
+
+  // The newest valid connection wins. The session is associated with the new
+  // socket before the old one is disconnected, so the old `disconnect` handler
+  // sees a different active id and cannot undo the return.
+  function takeOverSocket(socket, session) {
+    const previousId = session.activeSocketId;
+    if (!previousId || previousId === socket.id) return;
+    const previous = io.sockets.sockets.get(previousId);
+    previous?.emit('sessao:substituida', { motivo: 'Sua sessão foi retomada em outra conexão.' });
+    session.activeSocketId = socket.id;
+    previous?.disconnect(true);
+  }
+
+  // emitState is disabled when the caller returns the state in an ACK
+  // (sala:entrar/sala:criar), so the snapshot is computed once and never
+  // amplified. Handshake reconnections keep the event path because they have
+  // no entry ACK.
+  function attachSocket(socket, session, { emitState = true } = {}) {
+    clearDisconnectTimer(session);
+    takeOverSocket(socket, session);
     if (session.activeSocketId && session.activeSocketId !== socket.id) throw sessionAlreadyActiveError();
     const room = rooms.get(session.roomId);
     const member = room?.members.get(session.memberId);
@@ -386,15 +524,15 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
     socket.join(room.id);
     broadcastRoom(room, { exceptMemberId: session.memberId });
     const state = snapshot(room, session.memberId);
-    socket.emit('sala:estado', state);
+    if (emitState) socket.emit('sala:estado', state);
     return state;
   }
 
-  function pushMessage(room, message) {
+  function pushMessage(room, message, { exceptMemberId = null } = {}) {
     room.messages.push(message);
     if (room.messages.length > MAX_MESSAGES) room.messages.splice(0, room.messages.length - MAX_MESSAGES);
     room.messageRevision += 1;
-    broadcastRoom(room);
+    broadcastRoom(room, { includeMessages: true, exceptMemberId });
   }
 
   function rollForMember(room, session, expression, buttonName = null) {
@@ -476,10 +614,151 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
     return total;
   }
 
+  // Combined, de-duplicated payload of every character, inventory and
+  // handout image in the room. Identical data URLs count once, so sharing the
+  // same image between objects does not consume the budget twice.
+  function roomImageBytes(room) {
+    const values = [];
+    for (const character of room.characters.values()) {
+      values.push(character.image);
+      for (const item of character.inventory) values.push(item.image);
+    }
+    for (const handout of room.handouts.values()) values.push(handout.image);
+    for (const instance of room.handoutInstances.values()) values.push(instance.image);
+    values.push(room.presentedHandout?.image);
+    room.imageBytes = uniqueImageBytes(values);
+    return room.imageBytes;
+  }
+
+  function assertRoomImageBudget(room) {
+    if (roomImageBytes(room) > MAX_ROOM_IMAGE_BYTES) {
+      throw new Error('O conjunto de imagens da sala excede o limite de 32 MiB.');
+    }
+  }
+
+  // --- HTTP assets -------------------------------------------------------
+  // Entities keep their data URLs internally (ACM stays unchanged); snapshots
+  // expose only short per-member URLs backed by room.assets.
+
+  function collectRoomImageValues(room) {
+    const values = [];
+    if (room.background) values.push(room.background);
+    for (const token of room.tokens.values()) if (token.image) values.push(token.image);
+    for (const character of room.characters.values()) {
+      if (character.image) values.push(character.image);
+      for (const item of character.inventory) if (item.image) values.push(item.image);
+    }
+    for (const handout of room.handouts.values()) if (handout.image) values.push(handout.image);
+    for (const instance of room.handoutInstances.values()) if (instance.image) values.push(instance.image);
+    if (room.presentedHandout?.image) values.push(room.presentedHandout.image);
+    return values;
+  }
+
+  function syncAssets(room) {
+    const used = new Set();
+    for (const value of collectRoomImageValues(room)) {
+      let id = room.assetByData.get(value);
+      if (!id) {
+        const parsed = parseDataUrl(value);
+        if (!parsed) continue;
+        id = assetIdFor(parsed.bytes);
+        if (!room.assets.has(id)) {
+          room.assets.set(id, { id, mime: parsed.mime, bytes: parsed.bytes, size: parsed.bytes.length });
+        }
+        room.assetByData.set(value, id);
+      }
+      used.add(id);
+    }
+    for (const id of room.assets.keys()) if (!used.has(id)) room.assets.delete(id);
+    for (const [value, id] of room.assetByData) if (!used.has(id)) room.assetByData.delete(value);
+    for (const key of room.assetUrls.keys()) {
+      const [memberId, id] = key.split(':');
+      if (!room.assets.has(id) || !room.members.has(memberId)) room.assetUrls.delete(key);
+    }
+    return used;
+  }
+
+  function assetUrlFor(room, memberId, value) {
+    if (!value) return null;
+    const id = room.assetByData.get(value);
+    if (!id) return null;
+    const key = `${memberId}:${id}`;
+    let url = room.assetUrls.get(key);
+    if (!url) {
+      const token = signAssetToken({ secret: assetSecret, roomId: room.id, assetId: id, memberId });
+      url = `/assets/${room.id}/${id}?member=${memberId}&token=${token}`;
+      room.assetUrls.set(key, url);
+    }
+    return url;
+  }
+
+  function assetVisibleTo(room, assetId, memberId, role) {
+    const matches = (value) => Boolean(value) && room.assetByData.get(value) === assetId;
+    if (matches(room.background)) return true;
+    // Token images are already delivered to every room member in snapshots.
+    for (const token of room.tokens.values()) if (matches(token.image)) return true;
+    for (const character of room.characters.values()) {
+      if (!characterVisibleTo(character, memberId, role)) continue;
+      if (matches(character.image)) return true;
+      for (const item of character.inventory) if (matches(item.image)) return true;
+    }
+    const visibleHandoutIds = new Set();
+    for (const instance of room.handoutInstances.values()) {
+      if (role === 'mestre' || !instance.hidden) visibleHandoutIds.add(instance.handoutId);
+    }
+    if (room.presentedHandout) visibleHandoutIds.add(room.presentedHandout.id);
+    for (const handout of room.handouts.values()) {
+      if (role !== 'mestre' && !visibleHandoutIds.has(handout.id)) continue;
+      if (matches(handout.image)) return true;
+    }
+    for (const instance of room.handoutInstances.values()) {
+      if (role !== 'mestre' && instance.hidden) continue;
+      if (matches(instance.image)) return true;
+    }
+    return false;
+  }
+
   function pushEdit(room, undo, redo, tag = null) {
     room.editHistory.past.push({ undo, redo, tag, at: Date.now() });
     if (room.editHistory.past.length > 40) room.editHistory.past.shift();
     room.editHistory.future = [];
+  }
+
+  // Consecutive moves of the same token within one second are one undo step,
+  // mirroring the Fog grouping. Undo restores the first positions; redo jumps
+  // to the latest position of every token touched by the group (including
+  // tokens pushed by collision).
+  function pushMoveEdit(room, moverId, changes) {
+    const last = room.editHistory.past.at(-1);
+    const now = Date.now();
+    if (last?.tag === `move:${moverId}` && now - last.at < 1000 && room.editHistory.future.length === 0) {
+      for (const change of changes) last.after.set(change.id, change.after);
+      last.at = now;
+      room.editHistory.future = [];
+      return last;
+    }
+    const entry = {
+      tag: `move:${moverId}`,
+      at: now,
+      before: new Map(changes.map((change) => [change.id, change.before])),
+      after: new Map(changes.map((change) => [change.id, change.after])),
+    };
+    entry.undo = () => {
+      for (const [id, position] of entry.before) {
+        const token = room.tokens.get(id);
+        if (token) Object.assign(token, position);
+      }
+    };
+    entry.redo = () => {
+      for (const [id, position] of entry.after) {
+        const token = room.tokens.get(id);
+        if (token) Object.assign(token, position);
+      }
+    };
+    room.editHistory.past.push(entry);
+    if (room.editHistory.past.length > 40) room.editHistory.past.shift();
+    room.editHistory.future = [];
+    return entry;
   }
 
   function pushFogEdit(room, before, after) {
@@ -499,7 +778,9 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
     const entry = source.pop();
     (direction === 'undo' ? entry.undo : entry.redo)();
     (direction === 'undo' ? room.editHistory.future : room.editHistory.past).push(entry);
-    broadcastRoom(room, { includeBackground: true, includeTokenImages: true, includeWalls: true });
+    broadcastRoom(room, {
+      includeBackground: true, includeTokenImages: true, includeWalls: true, includeFog: true,
+    });
   }
 
   function commitWalls(room, nextWalls) {
@@ -569,9 +850,8 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
     if (Math.hypot(next.x - target.x, next.y - target.y) < 0.05) return null;
     const previous = { x: target.x, y: target.y };
     Object.assign(target, next, { pushedAt: now });
-    pushEdit(room,
-      () => Object.assign(target, previous),
-      () => Object.assign(target, next));
+    // The caller records one grouped history entry for the move and every
+    // collision push it caused.
     return { tokenId: target.id, from: previous, to: { ...next } };
   }
 
@@ -615,20 +895,33 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       error.data = { code: 'SESSION_INVALID' };
       return next(error);
     }
-    if (session.activeSocketId) {
-      const error = sessionAlreadyActiveError();
-      error.data = { code: error.code };
-      return next(error);
-    }
+    // A valid session may take over an older socket; the connection handler
+    // performs the substitution without waiting for the old timeout.
     socket.data.sessionToken = token;
     next();
   });
 
   io.on('connection', (socket) => {
+    const connectedAt = Date.now();
+    const peerIp = clientIpFrom({ peer: socket.handshake.address, headers: socket.handshake.headers });
+    logger?.info('connection', 'connected', {
+      transport: socket.conn.transport.name,
+      ip: logger.ip(peerIp),
+    });
+    socket.conn.on('upgrade', () => {
+      logger?.info('connection', 'transport-upgrade', { transport: socket.conn.transport.name });
+    });
     const token = socket.data.sessionToken;
     if (token) {
       const session = sessions.get(token);
-      if (session) attachSocket(socket, session);
+      if (session) {
+        try {
+          attachSocket(socket, session);
+        } catch (error) {
+          socket.emit('sessao:invalida', { error: error.message });
+          socket.disconnect(true);
+        }
+      }
     }
 
     register(socket, 'sala:criar', async (payload = {}) => {
@@ -636,48 +929,82 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
     });
 
     register(socket, 'sala:entrar', async (payload = {}) => {
-      const ip = socket.handshake.address || 'unknown';
+      const ip = clientIp(socket);
+      const tooManyJoins = () => new Error('Muitas tentativas de entrada. Aguarde um minuto.');
       const roomId = validateRoomId(payload.roomId);
       const name = validateName(payload.name);
       const joinRequestId = payload.joinRequestId === undefined ? null : payload.joinRequestId;
       if (joinRequestId !== null && (typeof joinRequestId !== 'string' || !/^[a-f0-9]{64}$/u.test(joinRequestId))) {
+        joinFailures.fail(ip);
         throw new Error('Identificador de entrada inválido.');
       }
       const room = rooms.get(roomId);
       if (!room) {
-        if (!limiter.allow(`join:${ip}`, 8, 60_000)) throw new Error('Muitas tentativas de entrada. Aguarde um minuto.');
+        if (joinFailures.blocked(ip)) throw tooManyJoins();
+        joinFailures.fail(ip);
         throw new Error('Sala não encontrada.');
       }
       const existingMember = joinRequestId && [...room.members.values()].find((member) => sessions.get(member.sessionToken)?.joinRequestId === joinRequestId);
       const existingSession = existingMember && sessions.get(existingMember.sessionToken);
-      if (!existingSession && !limiter.allow(`join:${ip}`, 8, 60_000)) throw new Error('Muitas tentativas de entrada. Aguarde um minuto.');
-      const password = existingSession ? '' : validatePassword(payload.password);
-      if (!existingSession && room.passwordHash) {
-        const candidate = await scrypt(password, room.passwordSalt);
-        if (candidate.length !== room.passwordHash.length || !crypto.timingSafeEqual(candidate, room.passwordHash)) {
-          throw new Error('Senha incorreta.');
+      // A recovery of an existing session is not a new attempt and must not be
+      // blocked by failures caused by other people behind the same tunnel IP.
+      if (!existingSession && joinFailures.blocked(ip)) throw tooManyJoins();
+      // Idempotent pending control: a second identical request while the first
+      // is still hashing the password must not create another session.
+      if (joinRequestId && !existingSession) {
+        const pending = room.pendingJoins.get(joinRequestId);
+        if (pending) {
+          if (pending.name !== name) throw new Error('Esta tentativa de entrada pertence a outro nome.');
+          return { pending: true };
         }
+        room.pendingJoins.set(joinRequestId, { name, socketId: socket.id, at: Date.now() });
       }
+      try {
+        const password = existingSession ? '' : validatePassword(payload.password);
+        if (!existingSession && room.passwordHash) {
+          const candidate = await scrypt(password, room.passwordSalt);
+          if (candidate.length !== room.passwordHash.length || !crypto.timingSafeEqual(candidate, room.passwordHash)) {
+            joinFailures.fail(ip);
+            throw new Error('Senha incorreta.');
+          }
+        }
 
-      if (joinRequestId) {
-        if (existingSession) {
+        if (joinRequestId && existingSession) {
           if (socket.data.sessionToken && socket.data.sessionToken !== existingSession.sessionToken) {
+            joinFailures.fail(ip);
             throw new Error('Esta conexão já está autenticada em uma sala.');
           }
-          if (existingSession.name !== name) throw new Error('Esta tentativa de entrada pertence a outro nome.');
-          if (existingSession.activeSocketId && existingSession.activeSocketId !== socket.id) throw sessionAlreadyActiveError();
-          if (existingSession.activeSocketId === socket.id) return { sessionToken: existingSession.sessionToken, state: snapshot(room, existingSession.memberId) };
-          const state = attachSocket(socket, existingSession);
+          if (existingSession.name !== name) {
+            joinFailures.fail(ip);
+            throw new Error('Esta tentativa de entrada pertence a outro nome.');
+          }
+          if (existingSession.activeSocketId === socket.id) {
+            // Avoid requeueing a large snapshot while the previous ACK is
+            // still in the transport buffer. writeBuffer is a heuristic only;
+            // the pending join map above is the idempotent guarantee.
+            const queued = (socket.conn?.writeBuffer?.length || 0) > 0;
+            if (queued) return { pending: true, sessionToken: existingSession.sessionToken, rev: room.rev };
+            return { sessionToken: existingSession.sessionToken, state: snapshot(room, existingSession.memberId) };
+          }
+          const state = attachSocket(socket, existingSession, { emitState: false });
           return { sessionToken: existingSession.sessionToken, state };
         }
-      }
 
-      if (socket.data.sessionToken) throw new Error('Esta conexão já está autenticada em uma sala.');
-      if (room.members.size >= MAX_MEMBERS) throw new Error('A sala atingiu o limite de participantes.');
-      const session = makeSession(room, name, 'jogador', joinRequestId);
-      const state = attachSocket(socket, session);
-      pushMessage(room, { id: crypto.randomUUID(), tipo: 'sistema', texto: `${name} entrou na sala.`, criadoEm: Date.now() });
-      return { sessionToken: session.sessionToken, state };
+        if (socket.data.sessionToken) {
+          joinFailures.fail(ip);
+          throw new Error('Esta conexão já está autenticada em uma sala.');
+        }
+        if (room.members.size >= MAX_MEMBERS) throw new Error('A sala atingiu o limite de participantes.');
+        const session = makeSession(room, name, 'jogador', joinRequestId);
+        // Add the message before the ACK snapshot so the newcomer sees it,
+        // and exclude them from the extra broadcast.
+        pushMessage(room, { id: crypto.randomUUID(), tipo: 'sistema', texto: `${name} entrou na sala.`, criadoEm: Date.now() },
+          { exceptMemberId: session.memberId });
+        const state = attachSocket(socket, session, { emitState: false });
+        return { sessionToken: session.sessionToken, state };
+      } finally {
+        if (joinRequestId) room.pendingJoins.delete(joinRequestId);
+      }
     });
 
     register(socket, 'token:add', async (payload = {}) => {
@@ -706,6 +1033,7 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
     register(socket, 'token:mover', async (payload = {}) => {
       const { room, session } = roomForSocket(socket);
       if (!limiter.allow(`token:move:${session.memberId}`, 30, 1000)) throw new Error('Movimentação rápida demais.');
+      const moveStartedAt = Date.now();
       const token = room.tokens.get(payload.tokenId);
       if (!token) throw new Error('Token não encontrado.');
       if (session.role !== 'mestre' && token.locked) throw new Error('Este token está bloqueado pelo Mestre.');
@@ -756,11 +1084,29 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
           }
         }
       }
-      const previousPosition = { x: token.x, y: token.y };
-      Object.assign(token, { x: finalX, y: finalY });
-      pushEdit(room, () => Object.assign(token, previousPosition), () => Object.assign(token, { x: finalX, y: finalY }));
-      broadcastRoom(room);
-      if (pushed) io.to(room.id).emit('token:empurrado', pushed);
+      if (moved > 0.02) {
+        const previousPosition = { x: token.x, y: token.y };
+        Object.assign(token, { x: finalX, y: finalY });
+        const changes = [{ id: token.id, before: previousPosition, after: { x: finalX, y: finalY } }];
+        if (pushed) changes.push({ id: pushed.tokenId, before: pushed.from, after: pushed.to });
+        pushMoveEdit(room, token.id, changes);
+        // Movement goes out as a small delta; the full state is only sent by
+        // events that really change other parts of the room.
+        const rev = nextRevision(room);
+        const delta = {
+          roomId: room.id,
+          rev,
+          moves: changes.map((change) => ({ id: change.id, x: change.after.x, y: change.after.y })),
+          hist: { canUndo: room.editHistory.past.length > 0, canRedo: room.editHistory.future.length > 0 },
+        };
+        io.to(room.id).emit('tokens:delta', delta);
+        logger?.aggregate('tokens:delta', {
+          bytes: Buffer.byteLength(JSON.stringify(delta)),
+          durationMs: Date.now() - moveStartedAt,
+          tokens: changes.length,
+        });
+        if (pushed) io.to(room.id).emit('token:empurrado', pushed);
+      }
       return { tokenId: token.id, x: finalX, y: finalY, ...(pushed ? { pushed: pushed.tokenId } : {}) };
     });
 
@@ -802,11 +1148,20 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
         Object.assign(updates, cellPoint({ x: token.x, y: token.y }, room.snapToGrid, updates.size));
       }
       let nextImageBytes = room.tokenImageBytes;
-      if (Object.hasOwn(payload, 'image')) {
+      if (Object.hasOwn(payload, 'image') || Object.hasOwn(payload, 'imageAsset')) {
         const bytesFromImage = (value) => value ? Buffer.byteLength(value.slice(value.indexOf(',') + 1), 'base64') : 0;
-        updates.image = payload.image === null ? null : validateImageDataUrl(payload.image, MAX_TOKEN_IMAGE_BYTES);
+        if (Object.hasOwn(payload, 'imageAsset')) {
+          // Copy/paste references an existing room asset instead of sending
+          // its base64 again. Authorization mirrors the HTTP asset route.
+          const asset = room.assets.get(String(payload.imageAsset));
+          if (!asset || !assetVisibleTo(room, asset.id, session.memberId, session.role)) {
+            throw new Error('Imagem não encontrada ou não autorizada.');
+          }
+          updates.image = validateImageDataUrl(dataUrlFromBytes(asset.mime, asset.bytes), MAX_TOKEN_IMAGE_BYTES);
+        } else {
+          updates.image = payload.image === null ? null : validateImageDataUrl(payload.image, MAX_TOKEN_IMAGE_BYTES);
+        }
         nextImageBytes = room.tokenImageBytes - bytesFromImage(token.image) + bytesFromImage(updates.image);
-        if (nextImageBytes > MAX_TOKEN_IMAGE_BYTES_PER_ROOM) throw new Error('A sala atingiu o limite total de 2 MB em imagens de token.');
       }
       if (!Object.keys(updates).length) throw new Error('Nenhuma alteração informada.');
       if (updates.size !== undefined) {
@@ -856,6 +1211,28 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       if (!limiter.allow(`background:${session.memberId}`, 4, 60_000)) throw new Error('Muitas alterações de fundo. Aguarde um minuto.');
       room.background = null;
       broadcastRoom(room, { includeBackground: true });
+    });
+
+    register(socket, 'mapa:grade', async (payload = {}) => {
+      const { room, session } = roomForSocket(socket);
+      requireMaster(session);
+      if (!limiter.allow(`map:grid:${session.memberId}`, 30, 60_000)) throw new Error('Muitas alterações na grade. Aguarde um pouco.');
+      const { gridSpacing } = payload;
+      if (!Number.isInteger(gridSpacing) || gridSpacing < MIN_GRID_SPACING || gridSpacing > MAX_GRID_SPACING) {
+        throw new Error('Espaçamento da grade inválido.');
+      }
+      if (room.gridSpacing === gridSpacing) return { gridSpacing: room.gridSpacing };
+      room.gridSpacing = gridSpacing;
+      broadcastRoom(room);
+      return { gridSpacing: room.gridSpacing };
+    });
+
+    register(socket, 'sala:sincronizar', async () => {
+      const { room, session } = roomForSocket(socket);
+      if (!limiter.allow(`sync:${session.memberId}`, 20, 10_000)) throw new Error('Muitas sincronizações. Aguarde um pouco.');
+      // Authoritative recovery for a revision gap. The background is omitted
+      // because the client already has it; everything else is complete.
+      return { rev: room.rev, state: snapshot(room, session.memberId, { includeBackground: false }) };
     });
 
     register(socket, 'mapa:modo', async (payload = {}) => {
@@ -919,7 +1296,7 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
         room.ambient.level = ambientLevel;
         room.ambient.mode = 'personalizado';
       }
-      broadcastRoom(room);
+      broadcastRoom(room, { includeFog: true });
       return {
         fog: { ...room.fog }, mistEnabled: room.mistEnabled, mistOpacity: room.mistOpacity,
         ambient: { ...room.ambient },
@@ -946,7 +1323,7 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       const previousMask = room.fog.hiddenMask;
       room.fog.hiddenMask = paintFogCells(room.fog.hiddenMask, [...unique.values()], hidden);
       pushFogEdit(room, previousMask, room.fog.hiddenMask);
-      broadcastRoom(room);
+      broadcastRoom(room, { includeFog: true });
       return { count: unique.size, hidden };
     });
 
@@ -957,7 +1334,7 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       const previousMask = room.fog.hiddenMask;
       room.fog.hiddenMask = createFogMask();
       pushFogEdit(room, previousMask, room.fog.hiddenMask);
-      broadcastRoom(room);
+      broadcastRoom(room, { includeFog: true });
       return { cleared: true };
     });
 
@@ -1173,8 +1550,8 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       const voiceMember = room.voiceMembers.get(session.memberId);
       if (voiceMember.speaking !== payload.speaking) {
         voiceMember.speaking = payload.speaking;
-        room.memberRevision += 1;
-        broadcastRoom(room);
+        // Light event only: a speaking flag must not cost a full room snapshot.
+        io.to(room.id).emit('voz:estado', { memberId: session.memberId, speaking: payload.speaking });
       }
     });
 
@@ -1240,10 +1617,56 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
         updatedAt: Date.now(),
       };
       room.characters.set(character.id, character);
-      if (recomputeCharacterImageBytes(room) > MAX_CHARACTER_IMAGE_BYTES_PER_ROOM) {
+      recomputeCharacterImageBytes(room);
+      try { assertRoomImageBudget(room); }
+      catch (error) {
         room.characters.delete(character.id);
         recomputeCharacterImageBytes(room);
-        throw new Error('A sala atingiu o limite total de 4 MB em imagens de personagem/inventário.');
+        roomImageBytes(room);
+        throw error;
+      }
+      room.characterRevision += 1;
+      broadcastRoom(room, { includeCharacterImages: true });
+      return { characterId: character.id };
+    });
+
+    register(socket, 'personagem:duplicar', async (payload = {}) => {
+      const { room, session } = roomForSocket(socket);
+      if (!limiter.allow(`char:create:${session.memberId}`, 10, 60_000)) throw new Error('Muitos personagens criados. Aguarde um pouco.');
+      if (room.characters.size >= MAX_CHARACTERS) throw new Error('A sala atingiu o limite de personagens.');
+      const source = room.characters.get(payload.characterId);
+      if (!source) throw new Error('Personagem não encontrado.');
+      const isMaster = session.role === 'mestre';
+      if (!characterVisibleTo(source, session.memberId, session.role)) throw new Error('Este personagem não está visível para você.');
+      if (!isMaster && !room.characterConfig.allowPlayerCreate) throw new Error('O Mestre não permitiu que jogadores criem personagens.');
+      const suffix = ' (cópia)';
+      const character = {
+        id: crypto.randomBytes(8).toString('hex'),
+        name: validateCharacterName(`${Array.from(source.name).slice(0, 32 - suffix.length).join('')}${suffix}`),
+        ownerId: session.memberId,
+        ownerName: room.members.get(session.memberId)?.name || session.name,
+        systemId: source.systemId,
+        visibility: isMaster ? source.visibility : 'owner',
+        fields: structuredClone(source.fields ?? []),
+        inventory: structuredClone(source.inventory ?? []),
+        diceButtons: structuredClone(source.diceButtons ?? []),
+        tokenId: null,
+        // Strings are immutable; each character references its own image and
+        // the ACM writes one asset per character, so editing the source never
+        // affects the copy.
+        image: source.image,
+        tokenConfig: structuredClone(source.tokenConfig ?? {}),
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      room.characters.set(character.id, character);
+      recomputeCharacterImageBytes(room);
+      try { assertRoomImageBudget(room); }
+      catch (error) {
+        room.characters.delete(character.id);
+        recomputeCharacterImageBytes(room);
+        roomImageBytes(room);
+        throw error;
       }
       room.characterRevision += 1;
       broadcastRoom(room, { includeCharacterImages: true });
@@ -1262,22 +1685,34 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       const updates = {};
       if (payload.name !== undefined) updates.name = validateCharacterName(payload.name);
       if (payload.fields !== undefined) updates.fields = validateFields(payload.fields);
-      if (payload.inventory !== undefined) updates.inventory = validateInventory(payload.inventory);
+      if (payload.inventory !== undefined) {
+        // The client only receives asset URLs for stored images. When it
+        // omits `image` for an item that already exists, keep the stored one;
+        // an explicit null still removes it.
+        updates.inventory = validateInventory(payload.inventory.map((item) => {
+          if (!item || Object.hasOwn(item, 'image')) return item;
+          const existing = character.inventory.find((entry) => entry.id === item.id);
+          return existing?.image ? { ...item, image: existing.image } : item;
+        }));
+      }
       if (payload.diceButtons !== undefined) updates.diceButtons = validateCharacterDiceButtons(payload.diceButtons);
       if (payload.tokenConfig !== undefined) updates.tokenConfig = validateTokenConfig(payload.tokenConfig);
-      const touchesImages = payload.image !== undefined || payload.inventory !== undefined;
       if (payload.image !== undefined) updates.image = validateCharacterImage(payload.image);
       if (payload.visibility !== undefined) {
         if (!isMaster) throw new Error('Apenas o Mestre pode alterar a visibilidade do personagem.');
         updates.visibility = validateVisibility(payload.visibility);
       }
       if (!Object.keys(updates).length) throw new Error('Nenhuma alteração informada.');
-      const previousImages = { image: character.image, inventory: character.inventory };
+      const previous = {};
+      for (const key of Object.keys(updates)) previous[key] = character[key];
       Object.assign(character, updates, { updatedAt: Date.now() });
-      if (touchesImages && recomputeCharacterImageBytes(room) > MAX_CHARACTER_IMAGE_BYTES_PER_ROOM) {
-        Object.assign(character, previousImages);
+      recomputeCharacterImageBytes(room);
+      try { assertRoomImageBudget(room); }
+      catch (error) {
+        Object.assign(character, previous);
         recomputeCharacterImageBytes(room);
-        throw new Error('A sala atingiu o limite total de 4 MB em imagens de personagem/inventário.');
+        roomImageBytes(room);
+        throw error;
       }
       room.characterRevision += 1;
       broadcastRoom(room, { includeCharacterImages: true });
@@ -1328,9 +1763,6 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
         if (!character.ownerId && !isMaster) throw new Error('Apenas o Mestre pode posicionar o token de um personagem sem dono.');
         const owner = character.ownerId ? room.members.get(character.ownerId) : room.members.get(room.masterMemberId);
         if (!owner) throw new Error('O dono do personagem não está mais na sala.');
-        if (room.tokenImageBytes + imageBytes(character.image) > MAX_TOKEN_IMAGE_BYTES_PER_ROOM) {
-          throw new Error('A sala atingiu o limite total de 2 MB em imagens de token.');
-        }
         const requested = cellPoint(
           validateCoordinates(payload.x === undefined ? 100 : payload.x, payload.y === undefined ? 100 : payload.y),
           room.snapToGrid, character.tokenConfig.size,
@@ -1355,7 +1787,6 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
         character.tokenId = token.id;
       } else {
         const nextBytes = room.tokenImageBytes - imageBytes(linked.image) + imageBytes(character.image);
-        if (nextBytes > MAX_TOKEN_IMAGE_BYTES_PER_ROOM) throw new Error('A sala atingiu o limite total de 2 MB em imagens de token.');
         assertPositionClear(room, { x: linked.x + 0.5, y: linked.y + 0.5 }, character.tokenConfig.size, linked.id,
           'O token do personagem não cabe na posição atual com esse tamanho.');
         Object.assign(linked, {
@@ -1415,6 +1846,7 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       if (character.image) room.characterImageBytes -= Buffer.byteLength(character.image.slice(character.image.indexOf(',') + 1), 'base64');
       room.characters.delete(character.id);
       recomputeCharacterImageBytes(room);
+      roomImageBytes(room);
       room.characterRevision += 1;
       broadcastRoom(room, { includeTokenImages: true, includeCharacterImages: true });
       return { characterId: character.id };
@@ -1446,7 +1878,6 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       if (room.handouts.size >= MAX_HANDOUTS) throw new Error('A sala atingiu o limite de handouts.');
       const image = validateHandoutImage(payload.image);
       const bytes = handoutImageBytes(image);
-      if (room.handoutImageBytes + bytes > MAX_HANDOUT_IMAGE_BYTES_PER_ROOM) throw new Error('A sala atingiu o limite de imagens de handout.');
       const handout = {
         id: crypto.randomBytes(8).toString('hex'),
         name: validateHandoutName(payload.name),
@@ -1457,6 +1888,13 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       };
       room.handouts.set(handout.id, handout);
       room.handoutImageBytes += bytes;
+      try { assertRoomImageBudget(room); }
+      catch (error) {
+        room.handouts.delete(handout.id);
+        room.handoutImageBytes -= bytes;
+        roomImageBytes(room);
+        throw error;
+      }
       room.handoutRevision += 1;
       broadcastRoom(room, { includeHandoutImages: true });
       return { handoutId: handout.id };
@@ -1471,14 +1909,19 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       const updates = {};
       if (payload.name !== undefined) updates.name = validateHandoutName(payload.name);
       if (payload.note !== undefined) updates.note = validateHandoutNote(payload.note);
-      if (payload.image !== undefined) {
-        updates.image = validateHandoutImage(payload.image);
-        const nextBytes = room.handoutImageBytes - handoutImageBytes(handout.image) + handoutImageBytes(updates.image);
-        if (nextBytes > MAX_HANDOUT_IMAGE_BYTES_PER_ROOM) throw new Error('A sala atingiu o limite de imagens de handout.');
-        room.handoutImageBytes = nextBytes;
-      }
+      if (payload.image !== undefined) updates.image = validateHandoutImage(payload.image);
       if (!Object.keys(updates).length) throw new Error('Nenhuma alteração informada.');
+      const previousImage = handout.image;
+      const previousBytes = room.handoutImageBytes;
       Object.assign(handout, updates, { updatedAt: Date.now() });
+      room.handoutImageBytes = previousBytes - handoutImageBytes(previousImage) + handoutImageBytes(handout.image);
+      try { assertRoomImageBudget(room); }
+      catch (error) {
+        handout.image = previousImage;
+        room.handoutImageBytes = previousBytes;
+        roomImageBytes(room);
+        throw error;
+      }
       if (room.presentedHandout?.id === handout.id) {
         room.presentedHandout = { id: handout.id, name: handout.name, image: handout.image };
       }
@@ -1499,6 +1942,7 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
         if (instance.handoutId === handout.id) room.handoutInstances.delete(id);
       }
       if (room.presentedHandout?.id === handout.id) room.presentedHandout = null;
+      roomImageBytes(room);
       room.handoutRevision += 1;
       broadcastRoom(room, { includeHandoutImages: true });
       return { handoutId: handout.id };
@@ -1511,7 +1955,10 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       const handout = room.handouts.get(payload.handoutId);
       if (!handout) throw new Error('Handout não encontrado.');
       if (room.handoutInstances.size >= MAX_HANDOUT_INSTANCES) throw new Error('A sala atingiu o limite de handouts no mapa.');
-      const instance = { id: crypto.randomBytes(8).toString('hex'), handoutId: handout.id, ...validateInstanceGeometry(payload) };
+      const instance = {
+        id: crypto.randomBytes(8).toString('hex'), handoutId: handout.id, ...validateInstanceGeometry(payload),
+        locked: false, hidden: false,
+      };
       room.handoutInstances.set(instance.id, instance);
       room.handoutRevision += 1;
       broadcastRoom(room, { includeHandoutImages: true });
@@ -1520,13 +1967,35 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
 
     register(socket, 'handout:instancia:atualizar', async (payload = {}) => {
       const { room, session } = roomForSocket(socket);
-      requireMaster(session);
       if (!limiter.allow(`handout:instance:${session.memberId}`, 60, 60_000)) throw new Error('Muitas ações de handout.');
       const instance = room.handoutInstances.get(payload.instanceId);
       if (!instance) throw new Error('Handout no mapa não encontrado.');
-      Object.assign(instance, validateInstanceGeometry(payload));
+      const isMaster = session.role === 'mestre';
+      const adminFields = ['locked', 'hidden'];
+      const wantsAdmin = adminFields.some((field) => Object.hasOwn(payload, field));
+      // Moving is not administering: any participant moves a visible,
+      // unlocked handout; lock/hide stay Master-only.
+      if (wantsAdmin && !isMaster) throw new Error('Apenas o Mestre pode bloquear ou ocultar handouts.');
+      if (!isMaster) {
+        if (instance.locked) throw new Error('Este handout está bloqueado pelo Mestre.');
+        if (instance.hidden) throw new Error('Este handout não está visível para você.');
+      }
+      const moves = ['x', 'y', 'width', 'height'].some((field) => Object.hasOwn(payload, field));
+      if (!moves && !wantsAdmin) throw new Error('Nenhuma alteração informada.');
+      if (moves) {
+        const geometry = validateInstanceGeometry({ ...instance, ...payload });
+        if (geometry.x + geometry.width > MAX_CELL + 1 || geometry.y + geometry.height > MAX_CELL + 1) {
+          throw new Error('O handout ultrapassa os limites do mapa.');
+        }
+        Object.assign(instance, geometry);
+      }
+      for (const field of adminFields) {
+        if (Object.hasOwn(payload, field)) instance[field] = validateTokenBoolean(payload[field], field === 'locked' ? 'Bloqueio do handout' : 'Visibilidade do handout');
+      }
       room.handoutRevision += 1;
-      broadcastRoom(room, { includeHandoutImages: true });
+      // Geometry-only moves keep the images already cached by clients; lock or
+      // visibility changes can require removing an instance from a snapshot.
+      broadcastRoom(room, { includeHandoutImages: wantsAdmin });
       return { instanceId: instance.id };
     });
 
@@ -1594,10 +2063,13 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       const previousInventory = character.inventory;
       character.inventory = inventory;
       character.updatedAt = Date.now();
-      if (recomputeCharacterImageBytes(room) > MAX_CHARACTER_IMAGE_BYTES_PER_ROOM) {
+      recomputeCharacterImageBytes(room);
+      try { assertRoomImageBudget(room); }
+      catch (error) {
         character.inventory = previousInventory;
         recomputeCharacterImageBytes(room);
-        throw new Error('A sala atingiu o limite de imagens de personagem/inventário.');
+        roomImageBytes(room);
+        throw error;
       }
       // Remoção do mapa + cópia no inventário na mesma operação síncrona.
       for (const instance of instances) room.handoutInstances.delete(instance.id);
@@ -1627,6 +2099,12 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
         instance.name = item.name;
       }
       room.handoutInstances.set(instance.id, instance);
+      try { assertRoomImageBudget(room); }
+      catch (error) {
+        room.handoutInstances.delete(instance.id);
+        roomImageBytes(room);
+        throw error;
+      }
       room.handoutRevision += 1;
       broadcastRoom(room, { includeHandoutImages: true });
       return { instanceId: instance.id };
@@ -1641,6 +2119,7 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       const targetSession = sessions.get(target.sessionToken);
       const targetSocket = targetSession?.activeSocketId ? io.sockets.sockets.get(targetSession.activeSocketId) : null;
       if (targetSession) {
+        clearDisconnectTimer(targetSession);
         targetSession.activeSocketId = null;
         sessions.delete(targetSession.sessionToken);
       }
@@ -1676,10 +2155,14 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
 
     register(socket, 'sala:sair', async () => {
       const { room, session } = roomForSocket(socket);
+      clearDisconnectTimer(session);
       if (session.role === 'mestre') {
         for (const member of room.members.values()) {
           const memberSession = sessions.get(member.sessionToken);
-          if (memberSession) sessions.delete(memberSession.sessionToken);
+          if (memberSession) {
+            clearDisconnectTimer(memberSession);
+            sessions.delete(memberSession.sessionToken);
+          }
           if (member.memberId === session.memberId) continue;
           const memberSocket = memberSession?.activeSocketId ? io.sockets.sockets.get(memberSession.activeSocketId) : null;
           memberSocket?.emit('sala:removido', { motivo: 'O Mestre encerrou a sala.' });
@@ -1709,18 +2192,38 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       return { encerrada: false };
     });
 
-    socket.on('disconnect', () => {
+    socket.on('disconnect', (reason) => {
       const session = sessions.get(socket.data.sessionToken);
+      logger?.info('connection', 'disconnected', {
+        reason,
+        durationMs: Date.now() - connectedAt,
+        active: session?.activeSocketId === socket.id,
+        ip: logger.ip(peerIp),
+      });
+      // A delayed disconnect from a socket that was already replaced must not
+      // touch the player who just returned.
       if (!session || session.activeSocketId !== socket.id) return;
       session.activeSocketId = null;
+      if (closing) return;
       const room = rooms.get(session.roomId);
-      const member = room?.members.get(session.memberId);
-      if (member) {
+      if (!room) return;
+      clearDisconnectTimer(session);
+      // Short drops should stay invisible: announce only if the session does
+      // not return within the grace period.
+      session.disconnectTimer = setTimeout(() => {
+        session.disconnectTimer = null;
+        if (session.activeSocketId !== null || sessions.get(session.sessionToken) !== session) return;
+        const currentRoom = rooms.get(session.roomId);
+        const member = currentRoom?.members.get(session.memberId);
+        if (!member) return;
         member.connected = false;
-        room.memberRevision += 1;
-        removeVoiceMember(room, session.memberId);
-        pushMessage(room, { id: crypto.randomUUID(), tipo: 'sistema', texto: `${session.name} desconectou.`, criadoEm: Date.now() });
-      }
+        currentRoom.memberRevision += 1;
+        removeVoiceMember(currentRoom, session.memberId);
+        pushMessage(currentRoom, {
+          id: crypto.randomUUID(), tipo: 'sistema', texto: `${session.name} desconectou.`, criadoEm: Date.now(),
+        });
+      }, disconnectGraceMs);
+      session.disconnectTimer.unref?.();
     });
   });
 
@@ -1738,9 +2241,13 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       passwordHash: null,
       members: new Map(),
       tokens: new Map(),
+      assets: new Map(),
+      assetByData: new Map(),
+      assetUrls: new Map(),
       tokenImageBytes: 0,
       background: null,
       snapToGrid: true,
+      gridSpacing: CELL_SIZE,
       fog: { enabled: false, hiddenMask: createFogMask(), color: '#000000', opacity: 1 },
       mistEnabled: false,
       mistOpacity: 0.3,
@@ -1753,6 +2260,7 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       characters: new Map(),
       characterConfig: { allowPlayerCreate: true, allowOwnerEdit: true },
       characterImageBytes: 0,
+      imageBytes: 0,
       characterRevision: 0,
       handouts: new Map(),
       handoutInstances: new Map(),
@@ -1761,6 +2269,8 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
       handoutRevision: 0,
       memberRevision: 0,
       messageRevision: 0,
+      rev: 0,
+      pendingJoins: new Map(),
       messages: [],
     };
     if (password) room.passwordHash = await scrypt(password, room.passwordSalt);
@@ -1793,7 +2303,8 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
     const result = await createRoom(payload);
     const session = sessions.get(result.sessionToken);
     try {
-      const state = attachSocket(socket, session);
+      // The state goes back in the ACK; do not emit it a second time.
+      const state = attachSocket(socket, session, { emitState: false });
       return { ...result, state };
     } catch (error) {
       sessions.delete(result.sessionToken);
@@ -1806,15 +2317,12 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
     return io.sockets.sockets.get(socketId) || null;
   }
 
-  function exportAcm(socketId) {
-    const socket = getSocket(socketId);
-    if (!socket) throw new Error('Conexão do Mestre inválida.');
-    const { room, session } = roomForSocket(socket);
-    requireMaster(session);
-    return createAcm({
+  function acmExportArgs(room) {
+    return {
       background: room.background,
       tokens: [...room.tokens.values()],
       snapToGrid: room.snapToGrid,
+      cellSize: room.gridSpacing,
       diceButtons: room.diceButtons,
       walls: room.walls,
       doorsInteractive: room.doorsInteractive,
@@ -1832,7 +2340,24 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
         ambientMode: room.ambient.mode,
         ambientLevel: room.ambient.level,
       },
-    });
+    };
+  }
+
+  function exportAcm(socketId) {
+    const socket = getSocket(socketId);
+    if (!socket) throw new Error('Conexão do Mestre inválida.');
+    const { room, session } = roomForSocket(socket);
+    requireMaster(session);
+    return createAcm(acmExportArgs(room));
+  }
+
+  async function exportAcmAsync(socketId) {
+    const socket = getSocket(socketId);
+    if (!socket) throw new Error('Conexão do Mestre inválida.');
+    const { room, session } = roomForSocket(socket);
+    requireMaster(session);
+    const bytes = await acmWorkers.run({ type: 'export', args: acmExportArgs(room) });
+    return Buffer.from(bytes);
   }
 
   function importAcm(socketId, archive) {
@@ -1840,7 +2365,21 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
     if (!socket) throw new Error('Conexão do Mestre inválida.');
     const { room, session } = roomForSocket(socket);
     requireMaster(session);
-    const restored = parseAcm(archive);
+    return applyRestoredAcm(room, session, parseAcm(archive));
+  }
+
+  async function importAcmAsync(socketId, archive) {
+    const socket = getSocket(socketId);
+    if (!socket) throw new Error('Conexão do Mestre inválida.');
+    const { room, session } = roomForSocket(socket);
+    requireMaster(session);
+    if (!Buffer.isBuffer(archive) && !(archive instanceof Uint8Array)) throw new Error('Arquivo ACM inválido.');
+    if (archive.length > MAX_ARCHIVE_BYTES) throw new Error('O arquivo ACM excede 100 MiB.');
+    const restored = await acmWorkers.run({ type: 'import', archive: Uint8Array.from(archive) });
+    return applyRestoredAcm(room, session, restored);
+  }
+
+  function applyRestoredAcm(room, session, restored) {
     const membersByName = new Map();
     for (const member of room.members.values()) {
       if (member.role !== 'jogador') continue;
@@ -1879,6 +2418,7 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
     room.tokens = new Map(placed.map((token) => [token.id, token]));
     room.tokenImageBytes = restored.tokenImageBytes;
     room.snapToGrid = restored.snapToGrid;
+    room.gridSpacing = restored.cellSize;
     room.diceButtons = restored.diceButtons;
     room.fog = {
       enabled: restored.vision.fogEnabled,
@@ -1919,8 +2459,17 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
     room.handoutImageBytes = [...room.handouts.values()].reduce((sum, handout) => (
       sum + (handout.image ? Buffer.byteLength(handout.image.slice(handout.image.indexOf(',') + 1), 'base64') : 0)
     ), 0);
+    // Old campaigns are restored even if they exceed today's 32 MiB budget;
+    // the budget applies to new image additions from here on.
+    roomImageBytes(room);
     room.handoutRevision += 1;
-    broadcastRoom(room, { includeBackground: true, includeTokenImages: true, includeWalls: true });
+    // ACM import replaces the whole table: send every category, including
+    // chat and Fog, so clients cannot keep stale data from the old campaign.
+    broadcastRoom(room, {
+      includeBackground: true, includeTokenImages: true, includeWalls: true,
+      includeCharacterImages: true, includeHandoutImages: true,
+      includeMessages: true, includeFog: true,
+    });
     return snapshot(room, session.memberId);
   }
 
@@ -1963,20 +2512,26 @@ async function createVttServer({ port = 3000, host = '0.0.0.0', tunnelTimeoutMs,
     sessions,
     port: actualPort,
     host,
+    disconnectGraceMs,
     createRoom,
     createRoomForSocket,
     issueHostTicket,
     getSocket,
     exportAcm,
+    exportAcmAsync,
     importAcm,
+    importAcmAsync,
     getConnectionInfo: connectionInfo,
     startTunnel: () => tunnel.start(),
     stopTunnel: () => tunnel.stop(),
     async close() {
       if (closing) return;
       closing = true;
+      acmWorkers.close();
       await tunnel.stop();
       await new Promise((resolve) => io.close(resolve));
+      for (const session of sessions.values()) clearDisconnectTimer(session);
+      sessions.clear();
     },
   };
 }

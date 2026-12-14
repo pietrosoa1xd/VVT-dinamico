@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createMaster, emit, joinRoom, startTestServer } = require('./helpers');
+const { MAX_TOKEN_SIZE, cellPoint } = require('../lib/board-camera');
 const { tokensOverlap } = require('../lib/token-collision');
 
 test('jogador move qualquer token visível, mas só edita o próprio', async (t) => {
@@ -60,29 +61,27 @@ test('movimento livre aceita frações e o Mestre pode alternar o snap validado 
   assert.deepEqual({ ok: free.ok, snapToGrid: free.snapToGrid }, { ok: true, snapToGrid: false });
   const syncedMove = new Promise((resolve, reject) => {
     const timeout = setTimeout(() => reject(new Error('live token update not received')), 2000);
-    const handler = (state) => {
-      const token = state.tokens.find((item) => item.id === created.tokenId);
-      if (token?.x !== 7.35 || token?.y !== 9.62) return;
+    const handler = (delta) => {
+      const move = delta.moves?.find((item) => item.id === created.tokenId);
+      if (move?.x !== 7.35 || move?.y !== 9.62) return;
       clearTimeout(timeout);
-      master.off('sala:estado', handler);
-      resolve(token);
+      master.off('tokens:delta', handler);
+      resolve(move);
     };
-    master.on('sala:estado', handler);
+    master.on('tokens:delta', handler);
   });
   const freeMove = await emit(player, 'token:mover', { tokenId: created.tokenId, x: 7.35, y: 9.62 });
-  assert.deepEqual({ ok: freeMove.ok, x: freeMove.x, y: freeMove.y }, { ok: true, x: 7.35, y: 9.62 });
-  assert.deepEqual(await syncedMove, {
-    id: created.tokenId, name: 'Batedor', x: 7.35, y: 9.62, color: '#44AA77', ownerId: result.state.meuMemberId,
-    ownerName: 'Jogador', size: 1, renderMode: 'circle', rotation: 0, flipX: false, opacity: 1, showName: true,
-    borderColor: '#141017', borderWidth: 1.5, locked: false, collision: false, lantern: false,
-    lanternRadius: 3, lanternAngle: 90, mass: 1,
-  });
+  assert.deepEqual({ ok: freeMove.ok, x: freeMove.x, y: freeMove.y },
+    { ok: true, ...cellPoint({ x: 7.35, y: 9.62 }, false, 1) });
+  assert.deepEqual(await syncedMove, { id: created.tokenId, x: 7.35, y: 9.62 });
 
   await emit(master, 'mapa:modo', { snapToGrid: true });
   const token = server.rooms.get(room.roomId).tokens.get(created.tokenId);
   assert.deepEqual({ x: token.x, y: token.y }, { x: 7, y: 10 });
   const snappedMove = await emit(player, 'token:mover', { tokenId: created.tokenId, x: 3.45, y: 4.78 });
-  assert.deepEqual({ ok: snappedMove.ok, x: snappedMove.x, y: snappedMove.y }, { ok: true, x: 3, y: 5 });
+  assert.deepEqual({ ok: snappedMove.ok, x: snappedMove.x, y: snappedMove.y },
+    { ok: true, ...cellPoint({ x: 3.45, y: 4.78 }, true, 1) });
+  assert.deepEqual({ x: snappedMove.x, y: snappedMove.y }, { x: 3, y: 5 });
   master.close();
   player.close();
   assert.equal(result.state.snapToGrid, true);
@@ -107,7 +106,7 @@ test('fundo sincroniza com participantes atuais e é incluído no snapshot de no
   const received = new Promise((resolve, reject) => {
     const timeout = setTimeout(() => reject(new Error('background update not received')), 2000);
     const handler = (state) => {
-      if (state.fundo !== png) return;
+      if (!state.fundo?.startsWith('/assets/')) return;
       clearTimeout(timeout);
       player.off('sala:estado', handler);
       resolve(state);
@@ -116,9 +115,9 @@ test('fundo sincroniza com participantes atuais e é incluído no snapshot de no
   });
   const set = await emit(master, 'fundo:definir', { dataUrl: png });
   assert.equal(set.ok, true);
-  assert.equal((await received).fundo, png);
+  assert.match((await received).fundo, /^\/assets\//u);
   const late = await joinRoom(server, room.roomId, 'Tardio');
-  assert.equal(late.result.state.fundo, png);
+  assert.match(late.result.state.fundo, /^\/assets\//u);
   master.close();
   player.close();
   late.socket.close();
@@ -134,7 +133,7 @@ test('troca segura de imagem, nome e tamanho de token sincroniza e respeita prop
     const timeout = setTimeout(() => reject(new Error('token update not received')), 2000);
     const handler = (state) => {
       const token = state.tokens.find((item) => item.id === created.tokenId);
-      if (token?.image !== png) return;
+      if (token?.name !== 'Feiticeiro' || !token?.image?.startsWith('/assets/')) return;
       clearTimeout(timeout);
       player.off('sala:estado', handler);
       resolve(state);
@@ -147,18 +146,18 @@ test('troca segura de imagem, nome e tamanho de token sincroniza e respeita prop
   const syncedToken = updatedState.tokens.find((token) => token.id === created.tokenId);
   assert.equal(syncedToken.name, 'Feiticeiro');
   assert.equal(syncedToken.size, 2);
-  assert.equal(syncedToken.image, png);
+  assert.match(syncedToken.image, /^\/assets\//u);
 
   const movementState = new Promise((resolve, reject) => {
     const timeout = setTimeout(() => reject(new Error('token movement not received')), 2000);
-    const handler = (state) => {
-      const token = state.tokens.find((item) => item.id === created.tokenId);
-      if (token?.x !== 2 || token?.y !== 3) return;
+    const handler = (delta) => {
+      const move = delta.moves?.find((item) => item.id === created.tokenId);
+      if (move?.x !== 2 || move?.y !== 3) return;
       clearTimeout(timeout);
-      player.off('sala:estado', handler);
-      resolve(token);
+      player.off('tokens:delta', handler);
+      resolve(move);
     };
-    player.on('sala:estado', handler);
+    player.on('tokens:delta', handler);
   });
   await emit(master, 'token:mover', { tokenId: created.tokenId, x: 2, y: 3 });
   const movedToken = await movementState;
@@ -166,11 +165,13 @@ test('troca segura de imagem, nome e tamanho de token sincroniza e respeita prop
 
   const denied = await emit(player, 'token:atualizar', { tokenId: created.tokenId, name: 'Tomado' });
   assert.equal(denied.ok, false);
-  const atomicReject = await emit(master, 'token:atualizar', { tokenId: created.tokenId, name: 'Não aplicar', size: 9 });
+  const atomicReject = await emit(master, 'token:atualizar', {
+    tokenId: created.tokenId, name: 'Não aplicar', size: MAX_TOKEN_SIZE + 1,
+  });
   assert.equal(atomicReject.ok, false);
   assert.equal(server.rooms.get(room.roomId).tokens.get(created.tokenId).name, 'Feiticeiro');
   const late = await joinRoom(server, room.roomId, 'Novo');
-  assert.equal(late.result.state.tokens.find((token) => token.id === created.tokenId).image, png);
+  assert.match(late.result.state.tokens.find((token) => token.id === created.tokenId).image, /^\/assets\//u);
   master.close();
   player.close();
   late.socket.close();
@@ -300,6 +301,28 @@ test('aumentar tamanho não confirma alteração que gere sobreposição', async
 
   const distant = await emit(player, 'token:add', { name: 'C', x: 30, y: 20, color: '#aa55cc' });
   assert.equal((await emit(master, 'token:atualizar', { tokenId: distant.tokenId, size: 3 })).ok, true);
+  master.close();
+  player.close();
+});
+
+test('token maior que 3 células persiste, move e não atravessa parede', async (t) => {
+  const server = await startTestServer(t);
+  const { socket: master, room } = await createMaster(server);
+  const { socket: player } = await joinRoom(server, room.roomId, 'Jogador');
+  const giant = await emit(player, 'token:add', { name: 'Dragão', x: 60, y: 60, size: 10, color: '#aa55cc' });
+  assert.equal(giant.ok, true);
+  const stored = () => server.rooms.get(room.roomId).tokens.get(giant.tokenId);
+  assert.equal(stored().size, 10);
+
+  const resized = await emit(player, 'token:atualizar', { tokenId: giant.tokenId, size: 12 });
+  assert.equal(resized.ok, true);
+  assert.equal(stored().size, 12);
+
+  await emit(master, 'paredes:adicionar', { x1: 68, y1: 50, x2: 68, y2: 75, thickness: 0.2 });
+  const blocked = await emit(player, 'token:mover', { tokenId: giant.tokenId, x: 70, y: 60 });
+  assert.equal(blocked.ok, true, 'o movimento é resolvido fisicamente, sem erro');
+  assert.ok(stored().x < 64, `token grande parou antes da parede (x=${stored().x})`);
+  assert.ok(stored().x + 6 <= 68, 'nenhuma parte do footprint atravessa a parede');
   master.close();
   player.close();
 });

@@ -2,12 +2,111 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const { crc32 } = require('node:zlib');
 const { unzipSync, zipSync, strToU8 } = require('fflate');
 const { createMaster, emit, joinRoom, startTestServer } = require('./helpers');
-const { parseAcm } = require('../lib/acm');
+const {
+  MAX_ARCHIVE_BYTES, MAX_ARCHIVE_CONTENT_BYTES, MAX_ARCHIVE_ENTRIES, createAcm, inspectZip, parseAcm,
+} = require('../lib/acm');
+const { MAX_IMAGE_BYTES } = require('../lib/validation');
 const { createFogMask, invertFogMask, isFogCellHidden, paintFogCell } = require('../lib/vision');
 
 const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jXXcAAAAASUVORK5CYII=';
+const MIB = 1024 * 1024;
+const PNG_BYTES = Buffer.from(PNG.slice(PNG.indexOf(',') + 1), 'base64');
+
+function makePng(size, random = false) {
+  const iend = PNG_BYTES.length - 12;
+  const prefix = PNG_BYTES.subarray(0, iend);
+  const suffix = PNG_BYTES.subarray(iend);
+  const payloadLength = size - prefix.length - suffix.length - 12;
+  if (payloadLength < 0) throw new Error('Fixture PNG is too small.');
+  const payload = random ? crypto.randomBytes(payloadLength) : Buffer.alloc(payloadLength);
+  const chunkType = Buffer.from('raNd', 'ascii'); // Valid ancillary PNG chunk ignored by decoders.
+  const chunk = Buffer.allocUnsafe(payloadLength + 12);
+  chunk.writeUInt32BE(payloadLength, 0);
+  chunkType.copy(chunk, 4);
+  payload.copy(chunk, 8);
+  chunk.writeUInt32BE(crc32(payload, crc32(chunkType)), payloadLength + 8);
+  return `data:image/png;base64,${Buffer.concat([prefix, chunk, suffix]).toString('base64')}`;
+}
+
+function makeItem(id, image = PNG) {
+  return { id, type: 'item', name: `Item ${id}`, description: '', quantity: 1, extra: '', handoutId: null, image, properties: [] };
+}
+
+function makeInventoryArchive(imageCount) {
+  const characters = [];
+  let nextImage = 1;
+  while (nextImage <= imageCount) {
+    const inventoryCount = Math.min(100, imageCount - nextImage + 1);
+    const inventory = Array.from({ length: inventoryCount }, () => {
+      const id = nextImage.toString(16).padStart(12, '0');
+      nextImage += 1;
+      return makeItem(id);
+    });
+    characters.push({
+      id: characters.length.toString(16).padStart(16, '0'),
+      name: `Personagem ${characters.length + 1}`,
+      fields: [],
+      inventory,
+    });
+  }
+  return createAcm({ background: null, tokens: [], snapToGrid: true, characters });
+}
+
+function makeDeclaredContentArchive(sizes) {
+  const files = {
+    'mesa.json': strToU8('{}'),
+    'metadata.json': strToU8('{}'),
+  };
+  const pngSignature = Buffer.alloc(8);
+  Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(pngSignature);
+  const fullImage = Buffer.alloc(20 * MIB);
+  pngSignature.copy(fullImage);
+  for (let index = 0; index < sizes.length; index += 1) {
+    const id = (index + 1).toString(16).padStart(16, '0');
+    files[`tokens/${id}.png`] = sizes[index] === fullImage.length
+      ? fullImage : fullImage.subarray(0, sizes[index]);
+  }
+  return Buffer.from(zipSync(files, { level: 6 }));
+}
+
+function sha256DataUrl(dataUrl) {
+  const bytes = Buffer.from(dataUrl.slice(dataUrl.indexOf(',') + 1), 'base64');
+  return crypto.createHash('sha256').update(bytes).digest('hex');
+}
+
+function withTimeout(promise, timeoutMs, message) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(message)), timeoutMs); }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+function waitForSocketState(socket, predicate, message) {
+  let timer;
+  let handler;
+  const cleanup = () => {
+    clearTimeout(timer);
+    socket.off('sala:estado', handler);
+  };
+  const promise = new Promise((resolve, reject) => {
+    timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(message));
+    }, 30_000);
+    handler = (state) => {
+      if (!predicate(state)) return;
+      cleanup();
+      resolve(state);
+    };
+    socket.on('sala:estado', handler);
+  });
+  return { promise, cleanup };
+}
 
 test('ACM salva e restaura fundo, imagens, tokens, posições, grade e botões sem estado de sessão', async (t) => {
   const server = await startTestServer(t);
@@ -16,6 +115,7 @@ test('ACM salva e restaura fundo, imagens, tokens, posições, grade e botões s
   const { socket: player, result: joined } = await joinRoom(server, createdRoom.roomId, 'Jogador', 'senha reservada');
   await emit(master, 'fundo:definir', { dataUrl: PNG });
   await emit(master, 'mapa:modo', { snapToGrid: false });
+  await emit(master, 'mapa:grade', { gridSpacing: 72 });
   await emit(master, 'visao:configurar', { fogEnabled: true, mistEnabled: true, fogColor: '#102030', fogOpacity: 0.75, mistOpacity: 0.4, ambientMode: 'noite' });
   await emit(master, 'visao:fog:pintar', { x: 8, y: 9, hidden: true });
   const created = await emit(player, 'token:add', { name: 'Feiticeiro', x: 7.25, y: 8.5, size: 1.5, color: '#aabbcc' });
@@ -43,7 +143,7 @@ test('ACM salva e restaura fundo, imagens, tokens, posições, grade e botões s
     { id: wall.wallId, kind: 'parede', x1: 10, y1: 10, x2: 14, y2: 10, thickness: 0.2, open: false, hinge: 'start', openDirection: 1, openAngle: 90, autoOpen: false },
     { id: door.wallId, kind: 'porta', x1: 14, y1: 10, x2: 16, y2: 10, thickness: 0.1, open: false, hinge: 'end', openDirection: -1, openAngle: 120, autoOpen: true },
   ]);
-  assert.deepEqual(mesa.map.grid, { cellSize: 48, maxCell: 200 });
+  assert.deepEqual(mesa.map.grid, { cellSize: 72, maxCell: 200 });
   assert.equal(mesa.map.backgroundAsset, 'mapa/fundo.png');
   assert.deepEqual(mesa.vision, {
     fogEnabled: true, fogColor: '#102030', fogOpacity: 0.75,
@@ -71,6 +171,7 @@ test('ACM salva e restaura fundo, imagens, tokens, posições, grade e botões s
   room.tokens.clear();
   room.tokenImageBytes = 0;
   room.snapToGrid = true;
+  room.gridSpacing = 48;
   room.diceButtons = [];
   room.fog = { enabled: false, hiddenMask: createFogMask(), color: '#000000', opacity: 1 };
   room.mistEnabled = false;
@@ -81,7 +182,8 @@ test('ACM salva e restaura fundo, imagens, tokens, posições, grade e botões s
   const received = new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('ACM board not synchronized')), 2000);
     const handler = (state) => {
-      if (state.fundo !== PNG || state.tokens[0]?.image !== PNG || state.diceButtons[0]?.id !== button.buttonId) return;
+      if (!state.fundo?.startsWith('/assets/') || !state.tokens[0]?.image?.startsWith('/assets/')
+        || state.diceButtons[0]?.id !== button.buttonId) return;
       clearTimeout(timer);
       player.off('sala:estado', handler);
       resolve(state);
@@ -90,6 +192,8 @@ test('ACM salva e restaura fundo, imagens, tokens, posições, grade e botões s
   });
   const state = server.importAcm(master.id, archive);
   assert.equal(state.snapToGrid, false);
+  assert.equal(state.gridSpacing, 72);
+  assert.equal(room.gridSpacing, 72);
   assert.equal(state.fog.enabled, true);
   assert.equal(state.mistEnabled, true);
   assert.equal(state.mistOpacity, 0.4);
@@ -117,8 +221,8 @@ test('ACM salva e restaura fundo, imagens, tokens, posições, grade e botões s
   assert.equal(room.passwordSalt.length, 16);
   assert.equal(room.members.get(joined.state.meuMemberId).diceMethod, 'vida-real');
   const late = await joinRoom(server, room.id, 'Visitante', 'senha reservada');
-  assert.equal(late.result.state.fundo, PNG);
-  assert.equal(late.result.state.tokens[0].image, PNG);
+  assert.match(late.result.state.fundo, /^\/assets\//u);
+  assert.match(late.result.state.tokens[0].image, /^\/assets\//u);
   assert.equal(late.result.state.diceButtons[0].id, button.buttonId);
   assert.equal(late.result.state.fog.enabled, true);
   assert.equal(late.result.state.mistEnabled, true);
@@ -180,6 +284,10 @@ test('ACM rejeita arquivos extras, traversal, versão desconhecida e estrutura i
   assert.throws(() => parseAcm(make({ 'mesa.json': mesa, 'metadata.json': metadata, '../fora.txt': {} })), /caminho|inválido/u);
   assert.throws(() => parseAcm(make({ 'mesa.json': { ...mesa, version: 2 }, 'metadata.json': metadata })), /versão|inválido/iu);
   assert.throws(() => parseAcm(make({ 'mesa.json': mesa })), /metadata|inválido/u);
+  const badGrid = (cellSize) => ({ ...mesa, map: { ...mesa.map, grid: { cellSize, maxCell: 200 } } });
+  assert.throws(() => parseAcm(make({ 'mesa.json': badGrid(7), 'metadata.json': metadata })), /grade|incompatível/iu);
+  assert.throws(() => parseAcm(make({ 'mesa.json': badGrid(257), 'metadata.json': metadata })), /grade|incompatível/iu);
+  assert.throws(() => require('../lib/acm').createAcm({ background: null, tokens: [], snapToGrid: true, cellSize: 7 }), /grade/iu);
 });
 
 test('ACM v1 continua carregando com visão desligada e defaults seguros para tokens novos', () => {
@@ -344,8 +452,12 @@ test('ACM salva e restaura personagens, fichas e configuração', async (t) => {
   })).ok, true);
   const handout = await emit(master, 'handout:criar', { name: 'Pista', image: PNG });
   assert.equal(handout.ok, true);
-  assert.equal((await emit(master, 'handout:instancia:criar', {
+  const mapInstance = await emit(master, 'handout:instancia:criar', {
     handoutId: handout.handoutId, x: 20, y: 20, width: 6, height: 6,
+  });
+  assert.equal(mapInstance.ok, true);
+  assert.equal((await emit(master, 'handout:instancia:atualizar', {
+    instanceId: mapInstance.instanceId, locked: true, hidden: true,
   })).ok, true);
   const placed = await emit(player, 'personagem:token', { characterId: character.characterId, action: 'place', x: 40, y: 40 });
   assert.equal(placed.ok, true);
@@ -355,18 +467,20 @@ test('ACM salva e restaura personagens, fichas e configuração', async (t) => {
   assert.equal(state.characters[0].name, 'Aria');
   assert.equal(state.characters[0].fields[0].value, 3);
   assert.equal(state.characters[0].ownerId, joined.state.meuMemberId);
-  assert.equal(state.characters[0].image, PNG);
+  assert.match(state.characters[0].image, /^\/assets\//u);
   assert.deepEqual(state.characters[0].tokenConfig, { color: '#44AA77', size: 1.5, renderMode: 'body' });
   assert.equal(state.characters[0].tokenId, placed.tokenId, 'associação personagem-token persiste');
-  assert.equal(state.tokens.find((token) => token.id === placed.tokenId).image, PNG);
+  assert.match(state.tokens.find((token) => token.id === placed.tokenId).image, /^\/assets\//u);
   assert.deepEqual(state.characters[0].inventory.map((item) => [item.name, item.quantity]), [['Corda', 2]]);
   assert.equal(state.characters[0].diceButtons[0].formula, '1d20+3');
   assert.equal(state.handouts.length, 1);
   assert.equal(state.handouts[0].name, 'Pista');
-  assert.equal(state.handouts[0].image, PNG);
+  assert.match(state.handouts[0].image, /^\/assets\//u);
   assert.equal(state.handoutInstances.length, 1);
   assert.equal(state.handoutInstances[0].width, 6);
   assert.equal(state.handoutInstances[0].handoutId, handout.handoutId);
+  assert.equal(state.handoutInstances[0].locked, true);
+  assert.equal(state.handoutInstances[0].hidden, true);
   assert.deepEqual(state.characterConfig, { allowPlayerCreate: false, allowOwnerEdit: true });
   master.close();
   player.close();
@@ -442,4 +556,255 @@ test('ACM v6 carrega portas antigas com defaults físicos', () => {
     kind: restored.walls[0].kind, open: restored.walls[0].open, hinge: restored.walls[0].hinge,
     openDirection: restored.walls[0].openDirection, openAngle: restored.walls[0].openAngle, autoOpen: restored.walls[0].autoOpen,
   }, { kind: 'porta', open: true, hinge: 'start', openDirection: 1, openAngle: 90, autoOpen: false });
+});
+
+test('ACM v11 mantém compatibilidade e migra handout revelado para a mesa', () => {
+  const handoutId = 'aaaaaaaaaaaaaaaa';
+  const imageAsset = `handouts/${handoutId}.png`;
+  const mesa = {
+    version: 11,
+    map: { backgroundAsset: null, grid: { cellSize: 48, maxCell: 200 } },
+    settings: { snapToGrid: true, doorsInteractive: false },
+    vision: {
+      fogEnabled: false, fogColor: '#000000', fogOpacity: 1, hiddenMask: createFogMask(),
+      mistEnabled: false, mistOpacity: 0.3, ambientMode: 'dia', ambientLevel: 1,
+    },
+    walls: [],
+    characters: [],
+    characterConfig: { allowPlayerCreate: true, allowOwnerEdit: true },
+    handouts: [{
+      id: handoutId, title: 'Pista antiga', description: '', text: 'Nota',
+      imageAsset, revealed: true, onTable: true,
+    }],
+    tokens: [],
+    diceButtons: [],
+  };
+  const legacy = zipSync({
+    'mesa.json': strToU8(JSON.stringify(mesa)),
+    'metadata.json': strToU8(JSON.stringify({ format: 'ACM', version: 11, exportedAt: new Date().toISOString() })),
+    [imageAsset]: Buffer.from(PNG.slice(PNG.indexOf(',') + 1), 'base64'),
+  });
+  const restored = parseAcm(legacy);
+  assert.equal(restored.handouts[0].name, 'Pista antiga');
+  assert.equal(restored.handouts[0].image, PNG);
+  assert.equal(restored.handoutInstances.length, 1);
+  assert.equal(restored.handoutInstances[0].locked, false);
+  assert.equal(restored.handoutInstances[0].hidden, false);
+  assert.equal(JSON.parse(Buffer.from(unzipSync(createAcm(restored))['mesa.json']).toString('utf8')).version, 12);
+});
+
+test('ACM preserva imagens de 20 MiB em todas as categorias e rejeita 20 MiB + 1 byte', () => {
+  const image = makePng(MAX_IMAGE_BYTES);
+  const tokenId = '0123456789abcdef';
+  const characterId = 'fedcba9876543210';
+  const handoutId = 'aaaaaaaaaaaaaaaa';
+  const itemId = 'bbbbbbbbbbbb';
+  // Two archives keep each compressed file under the 100 MiB limit while
+  // still round-tripping an exact 20 MiB image in every category.
+  const mapAndToken = createAcm({
+    background: image,
+    snapToGrid: true,
+    tokens: [{
+      id: tokenId, name: 'Token', x: 2, y: 3, color: '#123456', size: 1, ownerName: 'Mestre', image,
+    }],
+    characters: [{ id: characterId, name: 'Personagem', image }],
+  });
+  const restoredMap = parseAcm(mapAndToken);
+  assert.equal(restoredMap.background, image);
+  assert.equal(restoredMap.tokens[0].image, image);
+  assert.equal(restoredMap.characters[0].image, image);
+
+  const inventoryAndHandout = createAcm({
+    background: null,
+    snapToGrid: true,
+    tokens: [],
+    characters: [{ id: characterId, name: 'Personagem', inventory: [makeItem(itemId, image)] }],
+    handouts: [{ id: handoutId, name: 'Pista', note: '', image }],
+  });
+  const restoredHandouts = parseAcm(inventoryAndHandout);
+  assert.equal(restoredHandouts.characters[0].inventory[0].image, image);
+  assert.equal(restoredHandouts.handouts[0].image, image);
+
+  const oversized = makePng(MAX_IMAGE_BYTES + 1);
+  assert.throws(() => createAcm({ background: oversized, tokens: [], snapToGrid: true }), /20 MiB/u);
+  assert.throws(() => createAcm({
+    background: null, snapToGrid: true,
+    tokens: [{ id: tokenId, name: 'Token', x: 2, y: 3, color: '#123456', size: 1, ownerName: 'Mestre', image: oversized }],
+  }), /20 MiB/u);
+  assert.throws(() => createAcm({
+    background: null, snapToGrid: true, tokens: [],
+    characters: [{ id: characterId, name: 'Personagem', image: oversized }],
+  }), /20 MiB/u);
+  assert.throws(() => createAcm({
+    background: null, snapToGrid: true, tokens: [],
+    characters: [{ id: characterId, name: 'Personagem', inventory: [makeItem(itemId, oversized)] }],
+  }), /20 MiB/u);
+  assert.throws(() => createAcm({
+    background: null, snapToGrid: true, tokens: [],
+    handouts: [{ id: handoutId, name: 'Pista', note: '', image: oversized }],
+  }), /20 MiB/u);
+});
+
+test('ACM aceita mesa.json acima do antigo teto de 256 KiB sem ultrapassar o limite de conteúdo', () => {
+  const fields = Array.from({ length: 60 }, (_, index) => ({
+    key: `nota_${String(index).padStart(2, '0')}`,
+    label: `Anotação extensa ${index}`,
+    type: 'longtext',
+    value: 'x'.repeat(5000),
+  }));
+  const archive = createAcm({
+    background: null,
+    tokens: [],
+    snapToGrid: true,
+    characters: [{ id: 'fedcba9876543210', name: 'Personagem', fields }],
+  });
+  const mesaJson = unzipSync(archive)['mesa.json'];
+  assert.ok(mesaJson.length > 256 * 1024);
+  assert.ok(mesaJson.length < 64 * MIB);
+  const restored = parseAcm(archive);
+  assert.equal(restored.characters[0].fields.length, 60);
+  assert.equal(restored.characters[0].fields[59].value.length, 5000);
+});
+
+test('ACM importa próximo do teto compacto e não exporta um arquivo acima de 100 MiB', { timeout: 180_000 }, () => {
+  let archiveSize;
+  {
+    const background = makePng(20 * MIB, true);
+    const tokenImage = makePng(20 * MIB, true);
+    const characterImage = makePng(20 * MIB, true);
+    const handoutImage = makePng(20 * MIB, true);
+    const itemImage = makePng(19 * MIB, true);
+    const args = {
+      background,
+      snapToGrid: true,
+      tokens: [{
+        id: '0123456789abcdef', name: 'Token', x: 2, y: 3, color: '#123456', size: 1, ownerName: 'Mestre', image: tokenImage,
+      }],
+      characters: [{
+        id: 'fedcba9876543210', name: 'Personagem', image: characterImage,
+        inventory: [makeItem('bbbbbbbbbbbb', itemImage)],
+      }],
+      handouts: [{ id: 'aaaaaaaaaaaaaaaa', name: 'Pista', note: '', image: handoutImage }],
+    };
+    let archive = createAcm(args);
+    archiveSize = archive.length;
+    assert.ok(archiveSize > 95 * MIB, `arquivo próximo do teto: ${archiveSize} bytes`);
+    assert.ok(archiveSize <= MAX_ARCHIVE_BYTES);
+
+    let restored = parseAcm(archive);
+    assert.equal(sha256DataUrl(restored.background), sha256DataUrl(background));
+    assert.equal(sha256DataUrl(restored.tokens[0].image), sha256DataUrl(tokenImage));
+    assert.equal(sha256DataUrl(restored.characters[0].image), sha256DataUrl(characterImage));
+    assert.equal(sha256DataUrl(restored.characters[0].inventory[0].image), sha256DataUrl(itemImage));
+    assert.equal(sha256DataUrl(restored.handouts[0].image), sha256DataUrl(handoutImage));
+    restored = null;
+    archive = null;
+
+    const additionalItemImage = makePng(MIB, true);
+    assert.throws(() => createAcm({
+      ...args,
+      characters: [{
+        ...args.characters[0],
+        inventory: [...args.characters[0].inventory, makeItem('cccccccccccc', additionalItemImage)],
+      }],
+    }), /100 MiB/u);
+  }
+  assert.ok(archiveSize <= MAX_ARCHIVE_BYTES);
+});
+
+test('ACM bloqueia entrada acima de 100 MiB compactados', () => {
+  const oversized = Buffer.alloc(MAX_ARCHIVE_BYTES + 1);
+  assert.throws(() => parseAcm(oversized), /100 MiB/u);
+});
+
+test('limite de 256 MiB descompactados é independente do ZIP compacto', () => {
+  assert.equal(MAX_ARCHIVE_CONTENT_BYTES, 256 * MIB);
+  const nearLimit = makeDeclaredContentArchive([
+    ...Array(12).fill(20 * MIB),
+    15 * MIB,
+  ]);
+  assert.equal(inspectZip(nearLimit).size, 15, '255 MiB de imagens mais os dois manifestos cabem');
+
+  const aboveLimit = makeDeclaredContentArchive(Array(13).fill(20 * MIB));
+  assert.throws(() => parseAcm(aboveLimit), /256 MiB/u);
+  assert.ok(nearLimit.length < 2 * MIB, 'os dados repetidos ficam compactos; tamanho descompactado é outra proteção');
+});
+
+test('exportação aceita exatamente 503 entradas ZIP e recusa 504', () => {
+  const archive = makeInventoryArchive(501);
+  assert.equal(inspectZip(archive).size, MAX_ARCHIVE_ENTRIES);
+  const restored = parseAcm(archive);
+  assert.equal(restored.characters.reduce((count, character) => count + character.inventory.length, 0), 501);
+  assert.throws(() => makeInventoryArchive(502), /503 entradas ZIP/u);
+
+  const oversizedEntries = { 'mesa.json': strToU8('{}'), 'metadata.json': strToU8('{}') };
+  const smallPng = Buffer.from(PNG.slice(PNG.indexOf(',') + 1), 'base64');
+  for (let index = 0; index < 502; index += 1) {
+    oversizedEntries[`tokens/${(index + 1).toString(16).padStart(16, '0')}.png`] = smallPng;
+  }
+  assert.throws(() => parseAcm(Buffer.from(zipSync(oversizedEntries))), /503 entradas ZIP/u);
+});
+
+test('Socket.IO recebe imagens de 20 MiB em tokens e handouts com envelope abaixo de 32 MiB', async (t) => {
+  const server = await startTestServer(t);
+  const { socket: master, room } = await createMaster(server);
+  const { socket: player } = await joinRoom(server, room.roomId, 'Jogador');
+  const roomState = server.rooms.get(room.roomId);
+  const image = makePng(MAX_IMAGE_BYTES);
+  const maxSocketBytes = server.io.engine.opts.maxHttpBufferSize;
+  const serializedPacketBytes = Buffer.byteLength(
+    `420${JSON.stringify(['token:atualizar', { tokenId: '0123456789abcdef', image }])}`,
+  ) + 16; // Engine.IO/transport framing and the ACK envelope.
+  assert.equal(maxSocketBytes, 32 * MIB);
+  assert.ok(serializedPacketBytes < maxSocketBytes);
+  assert.ok(serializedPacketBytes > maxSocketBytes * 0.8, 'a transmissão exercita o limite real, não apenas um payload pequeno');
+
+  const createdToken = await emit(player, 'token:add', { name: 'Token grande', x: 2, y: 3, color: '#123456' });
+  assert.equal(createdToken.ok, true);
+  const hasAssetImage = (state, id) => state.tokens.some((token) => token.id === id && token.image?.startsWith('/assets/'));
+  const waitMasterToken = waitForSocketState(
+    master, (state) => hasAssetImage(state, createdToken.tokenId),
+    'Mestre não recebeu o token de 20 MiB',
+  );
+  const waitPlayerToken = waitForSocketState(
+    player, (state) => hasAssetImage(state, createdToken.tokenId),
+    'Jogador não recebeu o próprio token de 20 MiB',
+  );
+  let waitPlayerHandout;
+  try {
+    const ack = await withTimeout(
+      emit(player, 'token:atualizar', { tokenId: createdToken.tokenId, image }),
+      30_000,
+      'Upload Socket.IO do token de 20 MiB expirou',
+    );
+    assert.equal(ack.ok, true);
+    assert.equal(roomState.tokens.get(createdToken.tokenId).image, image);
+    assert.equal(roomState.tokenImageBytes, MAX_IMAGE_BYTES, 'não há limite agregado menor para imagens de token');
+    await Promise.all([waitMasterToken.promise, waitPlayerToken.promise]);
+
+    waitPlayerHandout = waitForSocketState(
+      player,
+      (state) => state.handoutAssets.some((asset) => asset.name === 'Pista grande' && asset.image?.startsWith('/assets/')),
+      'Jogador não recebeu a imagem de handout de 20 MiB colocada no mapa',
+    );
+    const handout = await withTimeout(
+      emit(master, 'handout:criar', { name: 'Pista grande', image }),
+      30_000,
+      'Upload Socket.IO do handout de 20 MiB expirou',
+    );
+    assert.equal(handout.ok, true);
+    assert.equal(roomState.handouts.get(handout.handoutId).image, image);
+    assert.equal(roomState.handoutImageBytes, MAX_IMAGE_BYTES);
+    const placed = await emit(master, 'handout:instancia:criar', {
+      handoutId: handout.handoutId, x: 20, y: 20, width: 6, height: 6,
+    });
+    assert.equal(placed.ok, true);
+    assert.equal((await waitPlayerHandout.promise).handoutAssets[0].name, 'Pista grande');
+  } finally {
+    waitMasterToken.cleanup();
+    waitPlayerToken.cleanup();
+    waitPlayerHandout?.cleanup();
+    master.close();
+    player.close();
+  }
 });

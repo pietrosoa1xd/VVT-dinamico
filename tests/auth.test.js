@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { io } = require('socket.io-client');
 const { connect, createMaster, emit, joinRoom, startTestServer } = require('./helpers');
 
 test('papel vem da sessão criada pelo servidor e não de campos do cliente', async (t) => {
@@ -18,7 +19,7 @@ test('papel vem da sessão criada pelo servidor e não de campos do cliente', as
   player.close();
 });
 
-test('token de sessão inválido ou já ativo não autentica outra conexão', async (t) => {
+test('token de sessão inválido não autentica e a sessão válida assume a conexão antiga', async (t) => {
   const server = await startTestServer(t);
   const { socket: master, room } = await createMaster(server);
   const { socket: player, result } = await joinRoom(server, room.roomId);
@@ -27,9 +28,25 @@ test('token de sessão inválido ou já ativo não autentica outra conexão', as
     assert.equal(error.data?.code, 'SESSION_INVALID');
     return true;
   });
-  await assert.rejects(connect(server, result.sessionToken), /já está conectada/);
+  const replaced = new Promise((resolve) => player.once('sessao:substituida', resolve));
+  const takeover = io(`http://127.0.0.1:${server.port}`, {
+    autoConnect: false, reconnection: false, auth: { sessionToken: result.sessionToken },
+  });
+  const statePromise = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('estado da sessão assumida não recebido')), 2000);
+    takeover.once('sala:estado', (state) => { clearTimeout(timer); resolve(state); });
+  });
+  await new Promise((resolve, reject) => {
+    takeover.once('connect', resolve);
+    takeover.once('connect_error', reject);
+    takeover.connect();
+  });
+  assert.equal((await statePromise).meuMemberId, result.state.meuMemberId);
+  assert.ok(await replaced);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(player.connected, false);
+  takeover.close();
   master.close();
-  player.close();
 });
 
 test('bloqueia origem de navegador diferente do host da sala', async (t) => {

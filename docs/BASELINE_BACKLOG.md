@@ -39,7 +39,7 @@ Origem de cada item: **[projeto]** = já documentado/previsto nos arquivos; **[u
 | Linha de visão / paredes bloqueando FOV | [sugestão] | O projeto antigo explicitamente não tinha colisão/linha de visão; exigiria geometria de mapa nova |
 | Tiles/recortes de mapa para não enviar pixels ocultos | [projeto] | Limitação aceita hoje; mudaria upload, snapshot e renderização |
 | Biblioteca de mapas e assets | [sugestão] | Hoje um fundo por mesa |
-| Editor/recorte de mapas, escala e grades variáveis | [sugestão] | Grade fixa 201×201, célula 48 |
+| Editor/recorte de mapas e escala fina | [sugestão] | O grid já acompanha a proporção da imagem e o espaçamento é configurável (8–256), com célula de coordenadas fixa em 48; capacidade 201×201, sem editor/recorte de mapas |
 | Fichas de personagem | [sugestão] | Só fazer se entrar no escopo original |
 | Histórico/log persistente e recuperação após falha | [sugestão] | Chat em memória, 100 mensagens |
 | Métricas de desempenho em mesas longas | [sugestão] | Sem medição real ainda |

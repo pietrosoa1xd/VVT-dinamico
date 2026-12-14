@@ -1,10 +1,18 @@
 'use strict';
 
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const byId = (id) => document.getElementById(id);
 const sessionKey = 'vtt.session-token';
 const pendingJoinKey = 'vtt.pending-join';
 const desktop = window.vttDesktop || null;
 const boardCamera = window.VttBoardCamera;
+const mapControls = window.VttMapControls;
+const rulerTools = window.VttRuler;
+const stateMerge = window.VttStateMerge;
+const revTools = window.VttRevSequence;
+const joinPolicy = window.VttJoinPolicy;
+const connectionStatus = window.VttConnectionStatus;
+const voiceActivityTools = window.VttVoiceActivity;
 const inviteUrlTools = window.VttInviteUrl;
 const visionTools = window.VttVision;
 const wallTools = window.VttWalls;
@@ -21,6 +29,7 @@ const socket = io({
 
 let sessionReconnectTimer = null;
 let sessionReconnectDelay = 1000;
+let sessionReplaced = false;
 
 let connectionInfo = null;
 let roomState = null;
@@ -55,11 +64,23 @@ let characterTab = 'sheet';
 let selectedHandoutId = null;
 let selectedHandoutInstanceId = null;
 let pendingHandoutId = null;
+let pendingHandoutInstanceId = null;
 let handoutDrag = null;
 const doorAnimations = new Map();
 const pushAnimations = new Map();
 let currentBackground = null;
 let backgroundImage = null;
+let serverGridSpacing = boardCamera.CELL_SIZE;
+let pendingGridSpacing = null;
+let gridSendTimer = null;
+let tokenSizeSend = null;
+let rulerActive = false;
+let rulerMeasurement = null;
+let ctrlHeld = false;
+let metaHeld = false;
+let lastRev = null;
+let syncPending = false;
+const bufferedDeltas = new Map();
 const tokenImages = new Map();
 const tokenImageBounds = new Map();
 let noticeTimer = null;
@@ -120,7 +141,7 @@ function scheduleSessionReconnect() {
 }
 
 function resumeSocketIfNeeded() {
-  if (socket.connected || socket.active) return;
+  if (sessionReplaced || socket.connected || socket.active) return;
   clearTimeout(sessionReconnectTimer);
   sessionReconnectTimer = null;
   socket.connect();
@@ -153,20 +174,47 @@ function pendingJoinRequestId(roomId, name) {
   return id;
 }
 
+function setJoinStatus(message) {
+  const status = byId('join-status');
+  if (status) status.textContent = message;
+}
+
+const delay = (ms) => new Promise((resolve) => window.setTimeout(resolve, Math.max(0, ms)));
+
 async function joinWithRecovery(payload) {
-  const deadline = Date.now() + 60000;
+  const started = Date.now();
+  const deadline = started + joinPolicy.MAX_JOIN_WAIT_MS;
   while (Date.now() < deadline) {
     await waitForSocketConnection(Math.min(15000, deadline - Date.now()));
     try {
-      return await emitAck('sala:entrar', payload);
+      const response = await emitAck('sala:entrar', payload, {
+        timeoutMs: Math.min(joinPolicy.INITIAL_ACK_TIMEOUT_MS, Math.max(1000, deadline - Date.now())),
+      });
+      if (response?.pending) {
+        // The server is still delivering the previous identical request.
+        // Do not resend binaries: wait for it to drain and retry lightly.
+        setJoinStatus('Carregando a mesa…');
+        const wait = joinPolicy.retryDelay({ errorCode: 'PENDING', elapsedMs: Date.now() - started });
+        if (wait === null) break;
+        await delay(wait);
+        continue;
+      }
+      return response;
     } catch (error) {
-      if (!['SESSION_ALREADY_ACTIVE', 'ACK_TIMEOUT'].includes(error.code)) throw error;
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) break;
-      await new Promise((resolve) => window.setTimeout(resolve, Math.min(2000, remaining)));
+      const wait = joinPolicy.retryDelay({
+        errorCode: error.code, socketConnected: socket.connected, elapsedMs: Date.now() - started,
+      });
+      if (wait === null) {
+        if (error.code === 'ACK_TIMEOUT') break;
+        throw error;
+      }
+      // While connected, extend the wait instead of immediately resending the
+      // full entry. A retry only happens after this controlled pause.
+      setJoinStatus(socket.connected ? 'Carregando a mesa…' : 'Reconectando…');
+      await delay(wait);
     }
   }
-  throw new Error('A entrada ainda está sendo recuperada. Verifique sua conexão e tente novamente.');
+  throw new Error('A entrada demorou mais de 90 segundos. Verifique sua conexão e tente novamente.');
 }
 
 function setConnectionBadge(label, online) {
@@ -177,6 +225,7 @@ function setConnectionBadge(label, online) {
 
 function updateConnection(info) {
   if (!info) return;
+  const previousConnection = connectionInfo;
   connectionInfo = info;
   byId('local-ip').textContent = info.ipLocal || '—';
   byId('local-port').textContent = info.porta || '—';
@@ -187,27 +236,46 @@ function updateConnection(info) {
   byId('table-local-port').textContent = info.porta || '—';
   byId('table-local-link').textContent = info.linkLocal || 'Indisponível';
   byId('table-local-link').href = info.linkLocal ? `${info.linkLocal}/` : '#';
+  const previousTunnel = previousConnection?.statusTunel;
+  const previousPublicLink = previousConnection?.linkPublico;
   const tunnel = info.statusTunel || {};
-  const isOnline = tunnel.status === 'online';
+  const tunnelStatus = tunnel.status || 'stopped';
+  const isOnline = tunnelStatus === 'online';
+  const isDegraded = tunnelStatus === 'degraded';
+  const isStarting = tunnelStatus === 'starting';
   byId('public-link').textContent = info.linkPublico || 'Desativado';
   byId('table-public-link').textContent = info.linkPublico || 'Desativado';
-  const tunnelLabel = isOnline ? `Ativo${tunnel.provider ? ` · ${tunnel.provider}` : ''}` : tunnel.status === 'starting' ? 'Iniciando…' : tunnel.status === 'unavailable' ? 'Indisponível' : 'Desativado';
+  const tunnelLabel = isOnline ? `Ativo${tunnel.provider ? ` · ${tunnel.provider}` : ''}`
+    : isDegraded ? `Degradado${tunnel.provider ? ` · ${tunnel.provider}` : ''}`
+      : isStarting ? 'Iniciando…'
+        : tunnelStatus === 'unavailable' ? 'Indisponível' : 'Desativado';
+  const timeLabel = (value) => (value
+    ? new Intl.DateTimeFormat('pt-BR', { hour: '2-digit', minute: '2-digit', second: '2-digit' }).format(new Date(value))
+    : '—');
+  const notes = [];
+  if (tunnel.error) notes.push(tunnel.error);
+  if (tunnelStatus !== 'stopped') {
+    notes.push(`Provedor: ${tunnel.provider || '—'} · Estado: ${tunnelStatus} · Última verificação: ${timeLabel(tunnel.lastCheckAt)} · Falhas consecutivas: ${tunnel.consecutiveFailures || 0}`);
+    if (tunnel.providerChangedAt) notes.push(`Provedor alterado às ${timeLabel(tunnel.providerChangedAt)}.`);
+    if (tunnel.urlChangedAt) notes.push(`URL alterada às ${timeLabel(tunnel.urlChangedAt)}; convites antigos podem não funcionar.`);
+  }
+  if (tunnel.provider === 'localtunnel') {
+    notes.push('Recomendado instalar o cloudflared para um túnel mais estável: https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/');
+  }
   const tunnelHelp = byId('tunnel-help');
-  if (tunnel.status === 'unavailable' && tunnel.error) {
-    tunnelHelp.hidden = false;
-    tunnelHelp.textContent = `Túnel indisponível: ${tunnel.error} O link local continua funcionando.`;
-  } else if (isOnline && tunnel.provider === 'localtunnel') {
-    tunnelHelp.hidden = false;
-    tunnelHelp.textContent = 'O LocalTunnel pode pedir confirmação antes de abrir: no PC do Mestre, acesse https://loca.lt/mytunnelpassword e informe o IP exibido na página do celular.';
-  } else {
-    tunnelHelp.hidden = true;
-    tunnelHelp.textContent = '';
+  tunnelHelp.hidden = notes.length === 0;
+  tunnelHelp.textContent = notes.join(' ');
+  if (previousTunnel?.provider && tunnel.provider && previousTunnel.provider !== tunnel.provider) {
+    notify(`O provedor do túnel mudou para ${tunnel.provider}.`);
+  }
+  if (previousPublicLink && info.linkPublico && previousPublicLink !== info.linkPublico) {
+    notify('A URL pública mudou. Convites antigos podem não funcionar.', true);
   }
   for (const id of ['tunnel-status', 'table-tunnel-status']) {
     const status = byId(id);
     status.replaceChildren();
     const dot = document.createElement('span');
-    dot.className = `status-dot${isOnline ? '' : ' muted'}`;
+    dot.className = `status-dot${isOnline ? '' : isDegraded || isStarting ? ' warn' : ' muted'}`;
     status.append(dot, document.createTextNode(` ${tunnelLabel}`));
   }
   if (desktop && roomState?.mestre?.memberId === roomState.meuMemberId) {
@@ -230,13 +298,13 @@ async function refreshConnection() {
   }
 }
 
-function emitAck(eventName, payload) {
+function emitAck(eventName, payload, { timeoutMs = 8000 } = {}) {
   return new Promise((resolve, reject) => {
     const timer = window.setTimeout(() => {
       const error = new Error('O servidor demorou para responder.');
       error.code = 'ACK_TIMEOUT';
       reject(error);
-    }, 8000);
+    }, timeoutMs);
     socket.emit(eventName, payload, (response) => {
       clearTimeout(timer);
       if (!response?.ok) {
@@ -253,6 +321,14 @@ function showTable(state) {
   if (!state) return;
   const previous = roomState;
   const previousRoomId = previous?.id;
+  if (previousRoomId !== state.id) {
+    lastRev = null;
+    bufferedDeltas.clear();
+    syncPending = false;
+  }
+  // A late snapshot must never roll a newer delta sequence back.
+  if (!revTools.acceptSnapshot(state.rev, lastRev)) return;
+  if (Number.isInteger(state.rev)) lastRev = state.rev;
   const previousMembers = previous?.memberRevision;
   const previousCharacters = previous?.characterRevision;
   const previousHandouts = previous?.handoutRevision;
@@ -264,9 +340,18 @@ function showTable(state) {
     ? token
     : { ...token, image: oldTokens.get(token.id)?.image || null });
   const oldCharacters = new Map((previous?.characters || []).map((character) => [character.id, character]));
-  const characters = (state.characters || []).map((character) => Object.hasOwn(character, 'image')
-    ? character
-    : { ...character, image: oldCharacters.get(character.id)?.image || null });
+  // Inventory images are merged by character + item id (ids are unique only
+  // inside one character), never by array position.
+  const oldItemImages = stateMerge.inventoryImageIndex(previous?.characters || []);
+  const characters = (state.characters || []).map((character) => {
+    const merged = {
+      ...character,
+      inventory: stateMerge.mergeInventoryImages(oldItemImages, character.id, character.inventory),
+    };
+    return Object.hasOwn(character, 'image')
+      ? merged
+      : { ...merged, image: oldCharacters.get(character.id)?.image || null };
+  });
   const oldHandouts = new Map((previous?.handouts || []).map((handout) => [handout.id, handout]));
   const handouts = (state.handouts || []).map((handout) => Object.hasOwn(handout, 'image')
     ? handout
@@ -313,6 +398,14 @@ function showTable(state) {
     if (!(roomState.walls || []).some((wall) => wall.id === id)) doorAnimations.delete(id);
   }
   if (!roomState.tokens.some((token) => token.id === selectedTokenId)) selectedTokenId = null;
+  serverGridSpacing = state.gridSpacing ?? boardCamera.CELL_SIZE;
+  const nextGridSpacing = pendingGridSpacing ?? serverGridSpacing;
+  roomState.gridSpacing = nextGridSpacing;
+  syncGridControls(nextGridSpacing);
+  if (tokenSizeSend) {
+    const preview = roomState.tokens.find((token) => token.id === tokenSizeSend.tokenId);
+    if (preview) preview.size = tokenSizeSend.size;
+  }
   if (previousRoomId !== state.id) {
     cameraCentered = false;
     selectedTokenId = null;
@@ -320,6 +413,11 @@ function showTable(state) {
     selectedCharacterId = null;
     selectedHandoutId = null;
     wallDraft = null;
+    pendingGridSpacing = null;
+    clearTimeout(gridSendTimer);
+    gridSendTimer = null;
+    tokenSizeSend = null;
+    rulerMeasurement = null;
     byId('wall-tool').value = 'none';
   }
   if (Object.hasOwn(state, 'fundo') && state.fundo !== currentBackground) setBackground(state.fundo);
@@ -332,6 +430,7 @@ function showTable(state) {
   byId('background-button').hidden = !isMaster;
   byId('remove-background').hidden = !isMaster;
   byId('token-tools').hidden = !isMaster;
+  for (const element of document.querySelectorAll('.grid-control')) element.hidden = !isMaster;
   byId('background-status').textContent = roomState.fundo ? 'Fundo carregado' : 'Sem fundo';
   byId('movement-mode').disabled = !isMaster;
   byId('vision-admin-controls').hidden = !isMaster;
@@ -354,7 +453,6 @@ function showTable(state) {
   byId('movement-mode').value = roomState.snapToGrid === false ? 'free' : 'snap';
   byId('token-name').disabled = false;
   byId('add-token').disabled = false;
-  if (connectionInfo) updateConnection(connectionInfo);
   if (previousMembers !== roomState.memberRevision || previousRoomId !== state.id) {
     renderMembers();
     renderVoiceStatus();
@@ -383,6 +481,7 @@ function showTable(state) {
   const visionHint = byId('vision-hint');
   visionHint.hidden = !ownLanternOn;
   visionHint.textContent = ownLanternOn ? 'Lanterna ligada: a visão fica limitada ao cone. Pressione L para alternar.' : '';
+  drainBufferedDeltas();
 }
 
 function syncField(id, property, value) {
@@ -401,14 +500,16 @@ function setBackground(dataUrl) {
   currentBackground = dataUrl;
   if (!dataUrl) {
     backgroundImage = null;
-    drawBoard();
+    centerCamera();
     return;
   }
   const image = new Image();
   image.onload = () => {
     if (currentBackground === dataUrl) {
       backgroundImage = image;
-      drawBoard();
+      // A new image can change the map rectangle (aspect ratio), so refit the
+      // camera instead of keeping a zoom/pan calculated for the old map.
+      centerCamera();
     }
   };
   image.onerror = () => notify('O fundo recebido não pôde ser exibido.', true);
@@ -417,6 +518,13 @@ function setBackground(dataUrl) {
 
 function formatTime(value) {
   return new Intl.DateTimeFormat('pt-BR', { hour: '2-digit', minute: '2-digit' }).format(new Date(value));
+}
+
+function applyVoiceIndicator(element, member) {
+  element.className = `member-voice${member.speaking ? ' talking' : ''}`;
+  element.textContent = member.inVoice ? (member.speaking ? '◖' : '♬') : '';
+  element.title = member.inVoice ? (member.speaking ? 'Falando' : 'Conectado à voz') : '';
+  element.setAttribute('aria-label', element.title);
 }
 
 function renderMembers() {
@@ -440,11 +548,9 @@ function renderMembers() {
     const status = document.createElement('span');
     status.className = `member-online${member.connected ? '' : ' offline'}`;
     status.title = member.connected ? 'Conectado' : 'Desconectado';
+    item.dataset.memberId = member.memberId;
     const voice = document.createElement('span');
-    voice.className = `member-voice${member.speaking ? ' talking' : ''}`;
-    voice.textContent = member.inVoice ? (member.speaking ? '◖' : '♬') : '';
-    voice.title = member.inVoice ? (member.speaking ? 'Falando' : 'Conectado à voz') : '';
-    voice.setAttribute('aria-label', voice.title);
+    applyVoiceIndicator(voice, member);
     item.append(avatar, name, role, voice, status);
     if (isMaster && member.role === 'jogador') {
       const kick = document.createElement('button');
@@ -525,7 +631,9 @@ function inventoryRow(item, editable) {
   const card = document.createElement('div');
   card.className = 'inventory-card';
   if (item.id) card.dataset.itemId = item.id;
-  if (item.image) card.dataset.image = item.image;
+  // Only a locally uploaded data URL may be echoed back. Stored images are
+  // asset URLs; the server keeps them when `image` is omitted.
+  if (item.image?.startsWith('data:')) card.dataset.image = item.image;
   if (item.handoutId) card.dataset.handoutId = item.handoutId;
 
   const row = document.createElement('div');
@@ -787,10 +895,11 @@ function renderCharacterEditor() {
   byId('character-add-die').disabled = !editable;
   showCharacterTab(characterTab);
   byId('character-save').disabled = !editable;
+  byId('character-duplicate').disabled = !editable;
   byId('character-remove').disabled = !(master || owner);
   const linked = character.tokenId ? (roomState.tokens || []).find((token) => token.id === character.tokenId) : null;
   byId('character-token-color').value = character.tokenConfig?.color || '#d7a95b';
-  byId('character-token-size').value = String(character.tokenConfig?.size ?? 1);
+  setSelectValue(byId('character-token-size'), character.tokenConfig?.size ?? 1);
   byId('character-token-render').value = character.tokenConfig?.renderMode || 'circle';
   for (const id of ['character-token-color', 'character-token-size', 'character-token-render', 'character-token-image']) {
     byId(id).disabled = !editable;
@@ -904,6 +1013,16 @@ byId('character-save').addEventListener('click', async () => {
     notify('Ficha salva e sincronizada.');
   } catch (error) { notify(error.message, true); }
 });
+byId('character-duplicate').addEventListener('click', async () => {
+  const character = selectedCharacter();
+  if (!character) return;
+  try {
+    const result = await emitAck('personagem:duplicar', { characterId: character.id });
+    selectedCharacterId = result.characterId;
+    renderCharacters();
+    notify('Personagem duplicado com ficha e imagem.');
+  } catch (error) { notify(error.message, true); }
+});
 byId('character-remove').addEventListener('click', async () => {
   const character = selectedCharacter();
   if (!character) return;
@@ -928,7 +1047,7 @@ byId('character-token-image').addEventListener('change', (event) => {
   const file = event.target.files?.[0];
   event.target.value = '';
   if (!file || !selectedCharacterId) return;
-  if (file.size > 20 * 1024 * 1024) return notify('A imagem do personagem deve ter no máximo 20 MB.', true);
+  if (file.size > MAX_IMAGE_BYTES) return notify('A imagem do personagem deve ter no máximo 20 MiB.', true);
   if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) return notify('Use uma imagem PNG, JPEG ou WebP.', true);
   const characterId = selectedCharacterId;
   const reader = new FileReader();
@@ -1141,6 +1260,7 @@ function drawHandoutInstances(context, cell) {
     const width = geometry.width * cell;
     const height = geometry.height * cell;
     context.save();
+    context.globalAlpha = instance.hidden ? 0.35 : 1;
     context.fillStyle = 'rgba(255, 244, 212, .08)';
     context.fillRect(x, y, width, height);
     if (image) context.drawImage(image, x, y, width, height);
@@ -1161,7 +1281,15 @@ function showHandoutActions(instance, point) {
   const asset = handoutAsset(instance.handoutId);
   if (!asset) return;
   pendingHandoutId = instance.handoutId;
+  pendingHandoutInstanceId = instance.id;
   byId('handout-actions-title').textContent = asset.name || 'Handout';
+  const master = isMasterView();
+  const lock = byId('handout-actions-lock');
+  lock.hidden = !master;
+  lock.textContent = instance.locked ? 'Desbloquear' : 'Bloquear';
+  const hide = byId('handout-actions-hide');
+  hide.hidden = !master;
+  hide.textContent = instance.hidden ? 'Mostrar' : 'Ocultar';
   const menu = byId('handout-actions');
   menu.dataset.openedAt = String(Date.now());
   menu.hidden = false;
@@ -1197,7 +1325,7 @@ byId('handout-image').addEventListener('change', (event) => {
   const file = event.target.files?.[0];
   event.target.value = '';
   if (!file || !selectedHandoutId) return;
-  if (file.size > 20 * 1024 * 1024) return notify('A imagem do handout deve ter no máximo 20 MB.', true);
+  if (file.size > MAX_IMAGE_BYTES) return notify('A imagem do handout deve ter no máximo 20 MiB.', true);
   if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) return notify('Use uma imagem PNG, JPEG ou WebP.', true);
   const handoutId = selectedHandoutId;
   const reader = new FileReader();
@@ -1260,6 +1388,16 @@ byId('handout-actions-share').addEventListener('click', async () => {
     byId('handout-actions').hidden = true;
   } catch (error) { notify(error.message, true); }
 });
+async function toggleHandoutInstance(field) {
+  const instance = (roomState?.handoutInstances || []).find((item) => item.id === pendingHandoutInstanceId);
+  if (!instance) return;
+  try {
+    await emitAck('handout:instancia:atualizar', { instanceId: instance.id, [field]: !instance[field] });
+    byId('handout-actions').hidden = true;
+  } catch (error) { notify(error.message, true); }
+}
+byId('handout-actions-lock').addEventListener('click', () => { void toggleHandoutInstance('locked'); });
+byId('handout-actions-hide').addEventListener('click', () => { void toggleHandoutInstance('hidden'); });
 document.addEventListener('pointerdown', (event) => {
   const menu = byId('handout-actions');
   if (menu.hidden || menu.contains(event.target)) return;
@@ -1455,9 +1593,216 @@ function editDiceButton(button) {
   byId('dice-button-name').focus();
 }
 
+// World coordinate unit: token positions, footprints, walls, fog and collision
+// all use this value. The visual grid spacing is a separate setting.
+function cellSize() {
+  return boardCamera.CELL_SIZE;
+}
+
+function gridSpacing() {
+  return roomState?.gridSpacing ?? boardCamera.CELL_SIZE;
+}
+
 function boardSize() {
   const canvas = byId('board');
-  return { width: canvas.clientWidth, height: canvas.clientHeight, cell: boardCamera.CELL_SIZE };
+  return { width: canvas.clientWidth, height: canvas.clientHeight, cell: cellSize() };
+}
+
+// The visible map follows the background aspect ratio; without an image the
+// historical 201 x 201 world remains the map.
+function currentMapSize() {
+  const image = backgroundImage;
+  if (image?.complete && image.naturalWidth && image.naturalHeight) {
+    return boardCamera.mapSizeForImage(image.naturalWidth, image.naturalHeight);
+  }
+  return boardCamera.fullMapSize();
+}
+
+function currentCameraLimits() {
+  const { width, height, cell } = boardSize();
+  return boardCamera.cameraLimits(currentMapSize(), { width, height }, cell);
+}
+
+function syncGridControls(value) {
+  const size = String(value ?? gridSpacing());
+  if (byId('grid-size').value !== size) byId('grid-size').value = size;
+  byId('grid-size-value').textContent = size;
+}
+
+// Spacing is purely visual: it never changes camera, token, wall or map
+// geometry. Only the grid line positions are redrawn.
+function setLocalGridSpacing(value, { announce = true } = {}) {
+  if (!roomState || !Number.isFinite(value)) return;
+  if (gridSpacing() === value) return;
+  roomState.gridSpacing = value;
+  syncGridControls(value);
+  if (announce) showToolPopup(`Grade: ${value}`);
+  queueDraw();
+}
+
+function sendGridSpacing() {
+  gridSendTimer = null;
+  if (!socket.connected || !roomState || !isMasterView()) {
+    pendingGridSpacing = null;
+    return;
+  }
+  const value = pendingGridSpacing ?? gridSpacing();
+  emitAck('mapa:grade', { gridSpacing: value }).then(() => {
+    if (pendingGridSpacing === value) pendingGridSpacing = null;
+  }).catch((error) => {
+    notify(error.message, true);
+    pendingGridSpacing = null;
+    setLocalGridSpacing(serverGridSpacing, { announce: false });
+  });
+}
+
+function queueGridSpacing(value) {
+  pendingGridSpacing = value;
+  setLocalGridSpacing(value);
+  clearTimeout(gridSendTimer);
+  gridSendTimer = setTimeout(sendGridSpacing, 180);
+}
+
+function adjustGridSize(direction) {
+  if (!roomState || !isMasterView()) return;
+  const next = mapControls.nextGridSize(gridSpacing(), direction);
+  if (next === gridSpacing()) return;
+  queueGridSpacing(next);
+}
+
+function setSelectValue(select, value) {
+  const text = String(value);
+  if (![...select.options].some((option) => option.value === text)) {
+    const option = document.createElement('option');
+    option.value = text;
+    option.textContent = text.replace('.', ',');
+    select.append(option);
+  }
+  select.value = text;
+}
+
+function adjustTokenSize(token, direction) {
+  if (!token) return;
+  const current = token.size ?? 1;
+  const next = mapControls.nextTokenSize(current, direction);
+  if (next === current) return;
+  const pending = tokenSizeSend?.tokenId === token.id
+    ? tokenSizeSend : { tokenId: token.id, original: current, timer: null };
+  token.size = next;
+  pending.size = next;
+  tokenSizeSend = pending;
+  // A resize during an active drag must update the footprint used by the
+  // local collision prediction, otherwise client and server disagree.
+  if (interaction?.type === 'token' && interaction.tokenId === token.id) interaction.tokenSize = next;
+  setSelectValue(byId('token-size'), next);
+  showToolPopup(`Token: ${String(next).replace('.', ',')} células`);
+  queueDraw();
+  clearTimeout(pending.timer);
+  pending.timer = setTimeout(async () => {
+    if (tokenSizeSend !== pending) return;
+    try {
+      await emitAck('token:atualizar', { tokenId: pending.tokenId, size: pending.size });
+      if (tokenSizeSend === pending) tokenSizeSend = null;
+    } catch (error) {
+      if (tokenSizeSend === pending) tokenSizeSend = null;
+      const stored = roomState?.tokens.find((item) => item.id === pending.tokenId);
+      if (stored) {
+        stored.size = pending.original;
+        setSelectValue(byId('token-size'), pending.original);
+        if (interaction?.type === 'token' && interaction.tokenId === pending.tokenId) {
+          interaction.tokenSize = pending.original;
+        }
+        queueDraw();
+      }
+      notify(error.message, true);
+    }
+  }, 180);
+}
+
+function rulerOptions() {
+  return {
+    snapToGrid: roomState?.snapToGrid !== false,
+    // Distances use the world coordinate cell, the same unit as tokens,
+    // walls and movement; the visual grid spacing is cosmetic.
+    cellSize: cellSize(),
+    unitPerCell: Math.max(0, Number(byId('ruler-meters').value) || 0),
+  };
+}
+
+function rulerUnitLabel() {
+  return (byId('ruler-unit').value.trim() || 'm').slice(0, 6);
+}
+
+function rulerWorldPoint(point) {
+  return rulerTools.rulerPoint(pointerWorld(point), rulerOptions());
+}
+
+function toggleRuler(force) {
+  rulerActive = force ?? !rulerActive;
+  if (!rulerActive) {
+    rulerMeasurement = null;
+    if (interaction?.type === 'ruler') interaction = null;
+  }
+  byId('ruler-toggle').setAttribute('aria-pressed', String(rulerActive));
+  byId('ruler-toggle').classList.toggle('active', rulerActive);
+  byId('board').style.cursor = rulerActive ? 'crosshair' : '';
+  queueDraw();
+}
+
+function cancelRuler() {
+  rulerMeasurement = null;
+  if (interaction?.type === 'ruler') interaction = null;
+  byId('board').style.cursor = rulerActive ? 'crosshair' : '';
+  queueDraw();
+}
+
+function saveRulerPrefs() {
+  try {
+    localStorage.setItem('vtt.ruler', JSON.stringify({
+      unitPerCell: Math.max(0, Number(byId('ruler-meters').value) || 0),
+      unitLabel: rulerUnitLabel(),
+    }));
+  } catch { /* storage may be unavailable */ }
+}
+
+function loadRulerPrefs() {
+  try {
+    const saved = JSON.parse(localStorage.getItem('vtt.ruler') || '{}');
+    if (Number.isFinite(saved.unitPerCell) && saved.unitPerCell >= 0) byId('ruler-meters').value = String(saved.unitPerCell);
+    if (typeof saved.unitLabel === 'string' && saved.unitLabel) byId('ruler-unit').value = saved.unitLabel;
+  } catch { /* keep defaults */ }
+}
+
+function drawRuler(context, ratio) {
+  const readout = byId('ruler-readout');
+  if (!rulerMeasurement) {
+    readout.hidden = true;
+    return;
+  }
+  const { from, to } = rulerMeasurement;
+  const distance = rulerTools.measure(from, to, rulerOptions());
+  context.save();
+  context.setTransform(ratio * camera.zoom, 0, 0, ratio * camera.zoom, ratio * camera.x, ratio * camera.y);
+  context.beginPath();
+  context.moveTo(from.x, from.y);
+  context.lineTo(to.x, to.y);
+  context.strokeStyle = '#ffd166';
+  context.lineWidth = 2 / camera.zoom;
+  context.setLineDash([6 / camera.zoom, 4 / camera.zoom]);
+  context.stroke();
+  context.setLineDash([]);
+  context.fillStyle = '#ffd166';
+  for (const point of [from, to]) {
+    context.beginPath();
+    context.arc(point.x, point.y, 4 / camera.zoom, 0, Math.PI * 2);
+    context.fill();
+  }
+  context.restore();
+  const midpoint = boardCamera.worldToScreen({ x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 }, camera);
+  readout.hidden = false;
+  readout.textContent = rulerTools.formatDistance(distance, { unitLabel: rulerUnitLabel(), showSquares: true });
+  readout.style.left = `${Math.min(Math.max(midpoint.x + 12, 4), Math.max(4, byId('board').clientWidth - 190))}px`;
+  readout.style.top = `${Math.min(Math.max(midpoint.y + 12, 4), Math.max(4, byId('board').clientHeight - 40))}px`;
 }
 
 function queueDraw() {
@@ -1473,8 +1818,12 @@ function queueDraw() {
 function centerCamera() {
   const { width, height, cell } = boardSize();
   if (!width || !height) return;
-  const worldSize = (boardCamera.MAX_CELL + 1) * cell;
-  camera = { zoom: 0.75, x: width / 2 - worldSize * 0.375, y: height / 2 - worldSize * 0.375 };
+  const map = currentMapSize();
+  const limits = boardCamera.cameraLimits(map, { width, height }, cell);
+  // Keep the familiar initial zoom when it is inside the viewport limits;
+  // otherwise use the limit that still frames the whole map.
+  const zoom = Math.max(limits.minZoom, Math.min(0.75, limits.maxZoom));
+  camera = boardCamera.centerMapInViewport(map, { width, height }, zoom, cell);
   cameraCentered = true;
   updateZoomLevel();
   queueDraw();
@@ -1486,9 +1835,24 @@ function updateZoomLevel() {
 
 function zoomBy(factor, point) {
   const { width, height } = boardSize();
-  camera = boardCamera.zoomAt(camera, point || { x: width / 2, y: height / 2 }, factor);
+  camera = boardCamera.zoomAt(camera, point || { x: width / 2, y: height / 2 }, factor, currentCameraLimits());
   updateZoomLevel();
   queueDraw();
+}
+
+// Window/viewport changes update the zoom limits without touching the user's
+// pan. If the viewport grew enough that the map would be too small, zoom in
+// around the viewport center.
+function handleBoardResize() {
+  const { width, height } = boardSize();
+  if (!width || !height) return;
+  const limits = currentCameraLimits();
+  if (camera.zoom < limits.minZoom || camera.zoom > limits.maxZoom) {
+    const target = Math.max(limits.minZoom, Math.min(limits.maxZoom, camera.zoom));
+    camera = boardCamera.zoomAt(camera, { x: width / 2, y: height / 2 }, target / camera.zoom, limits);
+  }
+  updateZoomLevel();
+  drawBoard();
 }
 
 function drawBoard() {
@@ -1508,28 +1872,43 @@ function drawBoard() {
   context.fillStyle = light ? '#e8e4da' : '#171923';
   context.fillRect(0, 0, width, height);
 
-  const worldSize = (boardCamera.MAX_CELL + 1) * cell;
+  const map = currentMapSize();
+  const mapWidth = map.width * cell;
+  const mapHeight = map.height * cell;
   context.setTransform(ratio * camera.zoom, 0, 0, ratio * camera.zoom, ratio * camera.x, ratio * camera.y);
   context.fillStyle = light ? '#e8e4da' : '#171923';
-  context.fillRect(0, 0, worldSize, worldSize);
-  if (backgroundImage?.complete && backgroundImage.naturalWidth) context.drawImage(backgroundImage, 0, 0, worldSize, worldSize);
+  context.fillRect(0, 0, mapWidth, mapHeight);
+  if (backgroundImage?.complete && backgroundImage.naturalWidth) {
+    // The map rectangle already has the image aspect ratio, so this never
+    // stretches or crops the background.
+    context.drawImage(backgroundImage, 0, 0, mapWidth, mapHeight);
+  }
   context.strokeStyle = light ? 'rgb(54 48 43 / 12%)' : 'rgb(232 225 242 / 12%)';
   context.lineWidth = 1 / camera.zoom;
-  const visible = boardCamera.visibleCellRange(camera, { width, height }, cell);
+  const spacing = gridSpacing();
+  const visible = boardCamera.visibleGridRange(camera, { width, height }, map, spacing);
+  context.save();
+  context.beginPath();
+  context.rect(0, 0, mapWidth, mapHeight);
+  context.clip();
   context.beginPath();
   for (let column = visible.left; column <= visible.right; column += 1) {
-    const x = column * cell;
-    context.moveTo(x, visible.top * cell);
-    context.lineTo(x, visible.bottom * cell);
+    const x = column * spacing;
+    context.moveTo(x, visible.top * spacing);
+    context.lineTo(x, visible.bottom * spacing);
   }
   for (let row = visible.top; row <= visible.bottom; row += 1) {
-    const y = row * cell;
-    context.moveTo(visible.left * cell, y);
-    context.lineTo(visible.right * cell, y);
+    const y = row * spacing;
+    context.moveTo(visible.left * spacing, y);
+    context.lineTo(visible.right * spacing, y);
   }
   context.stroke();
+  context.restore();
+  // Exact map boundary, including the partial edge cell when the image does
+  // not end on a cell multiple.
+  context.strokeRect(0, 0, mapWidth, mapHeight);
 
-  drawMist(context, worldSize, light);
+  drawMist(context, mapWidth, mapHeight, light);
   drawWalls(context, cell);
   drawHandoutInstances(context, cell);
   const isMaster = isMasterView();
@@ -1611,25 +1990,29 @@ function drawBoard() {
   if (!isMaster) {
     const darkness = buildDarknessOverlay(width, height, ratio);
     if (darkness) context.drawImage(darkness, 0, 0, width, height);
-    const fogOverlay = getFogOverlay();
-    if (fogOverlay) {
-      context.save();
-      context.imageSmoothingEnabled = false;
-      context.drawImage(fogOverlay, camera.x, camera.y, worldSize * camera.zoom, worldSize * camera.zoom);
-      context.restore();
-    }
+    drawFogLayer(context, getFogOverlay(), map, cell);
   } else {
     for (const token of roomState?.tokens || []) {
       if (token.lantern === true) drawLanternCone(context, token);
     }
-    const fogPreview = getMasterFogPreview();
-    if (fogPreview) {
-      context.save();
-      context.imageSmoothingEnabled = false;
-      context.drawImage(fogPreview, camera.x, camera.y, worldSize * camera.zoom, worldSize * camera.zoom);
-      context.restore();
-    }
+    drawFogLayer(context, getMasterFogPreview(), map, cell);
   }
+  drawRuler(context, ratio);
+}
+
+// The fog bitmap is always 201 x 201 cells, one pixel per cell. Draw it at the
+// same world scale as the grid and clip to the map, so mask cell (0,0) stays on
+// world cell (0,0) instead of stretching the bitmap over a smaller map.
+function drawFogLayer(context, canvas, map, cell) {
+  if (!canvas) return;
+  context.save();
+  context.imageSmoothingEnabled = false;
+  context.beginPath();
+  context.rect(camera.x, camera.y, map.width * cell * camera.zoom, map.height * cell * camera.zoom);
+  context.clip();
+  context.drawImage(canvas, camera.x, camera.y,
+    visionTools.GRID_SIDE * cell * camera.zoom, visionTools.GRID_SIDE * cell * camera.zoom);
+  context.restore();
 }
 
 function tokenRotation(token) {
@@ -1665,9 +2048,12 @@ function isMasterView() {
 function lanternLights() {
   return (roomState?.tokens || []).filter((token) => token.lantern === true).map((token) => ({
     ownerId: token.ownerId,
+    // Vision works in cell-index coordinates: an integer is the center of
+    // that cell. Drawing adds the +0.5 when converting to world units.
     x: token.x,
     y: token.y,
-    radius: token.lanternRadius ?? 3,
+    // Configured in visual grid cells; the vision bitmap uses world cells.
+    radius: visionTools.lanternRadiusForGrid(token.lanternRadius ?? 3, gridSpacing()),
     angle: token.lanternAngle ?? 360,
     rotation: tokenRotation(token),
   }));
@@ -1682,7 +2068,7 @@ function ownLanternOn() {
   return ownLanternLights().length > 0;
 }
 
-function drawMist(context, worldSize, lightTheme) {
+function drawMist(context, mapWidth, mapHeight, lightTheme) {
   if (roomState?.mistEnabled !== true) return;
   // A lit lantern clears the atmospheric mist for that viewer only.
   if (!isMasterView() && ownLanternOn()) return;
@@ -1691,16 +2077,33 @@ function drawMist(context, worldSize, lightTheme) {
   context.save();
   context.globalAlpha = opacity;
   context.fillStyle = lightTheme ? '#f3efe6' : '#9aa6bd';
-  context.fillRect(0, 0, worldSize, worldSize);
+  context.fillRect(0, 0, mapWidth, mapHeight);
   context.restore();
 }
 
 // Adds a lantern's circular sector in screen coordinates. 0 degrees points
 // up/north and rotation grows clockwise, matching the token rotation.
 function addConePath(context, light) {
-  const cell = boardCamera.CELL_SIZE;
+  const cell = cellSize();
   const center = boardCamera.worldToScreen({ x: (light.x + .5) * cell, y: (light.y + .5) * cell }, camera);
   const radius = light.radius * cell * camera.zoom;
+  const aperture = light.angle * Math.PI / 180;
+  const facing = (light.rotation - 90) * Math.PI / 180;
+  if (aperture >= Math.PI * 2) {
+    context.moveTo(center.x + radius, center.y);
+    context.arc(center.x, center.y, radius, 0, Math.PI * 2);
+  } else {
+    context.moveTo(center.x, center.y);
+    context.arc(center.x, center.y, radius, facing - aperture / 2, facing + aperture / 2);
+    context.closePath();
+  }
+}
+
+// Adds a lantern's circular sector in world coordinates, used by the Master
+// preview while the canvas is under the world transform.
+function addConePathWorld(context, light, cell) {
+  const center = { x: (light.x + .5) * cell, y: (light.y + .5) * cell };
+  const radius = light.radius * cell;
   const aperture = light.angle * Math.PI / 180;
   const facing = (light.rotation - 90) * Math.PI / 180;
   if (aperture >= Math.PI * 2) {
@@ -1717,13 +2120,13 @@ function drawLanternCone(context, token) {
   const light = {
     x: token.x,
     y: token.y,
-    radius: token.lanternRadius ?? 3,
+    radius: visionTools.lanternRadiusForGrid(token.lanternRadius ?? 3, gridSpacing()),
     angle: token.lanternAngle ?? 360,
     rotation: tokenRotation(token),
   };
   context.save();
   context.beginPath();
-  addConePath(context, light);
+  addConePathWorld(context, light, cellSize());
   context.fillStyle = 'rgba(255, 209, 128, 0.12)';
   context.fill();
   context.strokeStyle = 'rgba(255, 209, 128, 0.38)';
@@ -1737,7 +2140,8 @@ function wallToolValue() {
 }
 
 function toCellPoint(point) {
-  return { x: point.x / boardCamera.CELL_SIZE, y: point.y / boardCamera.CELL_SIZE };
+  const cell = cellSize();
+  return { x: point.x / cell, y: point.y / cell };
 }
 
 function clampCellPoint(point) {
@@ -2020,7 +2424,7 @@ function buildDarknessOverlay(width, height, ratio) {
   }
   // Keep each own token readable even at night or with a narrow cone.
   context.globalAlpha = 1;
-  const cell = boardCamera.CELL_SIZE;
+  const cell = cellSize();
   for (const token of roomState.tokens) {
     if (token.ownerId !== roomState.meuMemberId) continue;
     const center = boardCamera.worldToScreen({ x: (token.x + .5) * cell, y: (token.y + .5) * cell }, camera);
@@ -2178,8 +2582,9 @@ function paintFogAt(point) {
   const brush = byId('fog-brush').value;
   if (brush !== 'reveal' && brush !== 'hide') return;
   const world = pointerWorld(point);
-  const x = Math.floor(world.x / boardCamera.CELL_SIZE);
-  const y = Math.floor(world.y / boardCamera.CELL_SIZE);
+  const cell = cellSize();
+  const x = Math.floor(world.x / cell);
+  const y = Math.floor(world.y / cell);
   if (x < 0 || y < 0 || x > boardCamera.MAX_CELL || y > boardCamera.MAX_CELL) {
     interaction.lastCell = null;
     return;
@@ -2192,10 +2597,11 @@ function paintFogAt(point) {
 
 function tokenAt(point) {
   const world = pointerWorld(point);
+  const cell = cellSize();
   return [...(roomState?.tokens || [])].reverse().find((token) => {
     if (!tokenVisibleToMe(token)) return false;
-    const dx = world.x - (token.x + .5) * boardCamera.CELL_SIZE;
-    const dy = world.y - (token.y + .5) * boardCamera.CELL_SIZE;
+    const dx = world.x - (token.x + .5) * cell;
+    const dy = world.y - (token.y + .5) * cell;
     const radians = -tokenRotation(token) * Math.PI / 180;
     const rotatedX = dx * Math.cos(radians) - dy * Math.sin(radians);
     const rotatedY = dx * Math.sin(radians) + dy * Math.cos(radians);
@@ -2205,25 +2611,33 @@ function tokenAt(point) {
       if (bodyImage) {
         const bounds = getImageVisibleBounds(token.image, bodyImage);
         return tokenRenderTools.bodyHitTest(bounds.sw, bounds.sh,
-          boardCamera.CELL_SIZE * (token.size || 1), localX, rotatedY);
+          cell * (token.size || 1), localX, rotatedY);
       }
-      const half = boardCamera.CELL_SIZE * (token.size || 1) / 2;
+      const half = cell * (token.size || 1) / 2;
       return Math.abs(localX) <= half && Math.abs(rotatedY) <= half;
     }
-    const radius = boardCamera.CELL_SIZE * .42 * (token.size || 1);
+    const radius = cell * .42 * (token.size || 1);
     return rotatedX * rotatedX + rotatedY * rotatedY <= radius * radius;
   }) || null;
 }
 
 function tokenVisibleToMe(token) {
   if (!roomState || roomState.mestre?.memberId === roomState.meuMemberId) return true;
-  return visionTools.isCellVisible({
+  // Exact token position: fog uses the containing cell, but the lantern cone
+  // must not reject the token because of a fractional drag position. The
+  // selected token and the player's own tokens ignore the cone: moving or
+  // lighting must not make a token lose its own interaction.
+  const ignoresCone = mapControls.ignoresLanternCone({
+    tokenId: token.id, selectedTokenId, tokenOwnerId: token.ownerId, memberId: roomState.meuMemberId,
+  });
+  const lights = ignoresCone ? [] : lanternLights();
+  return visionTools.isPointVisible({
     fogEnabled: roomState.fog?.enabled === true,
     hiddenMask: roomState.fog?.hiddenMask,
     role: 'jogador',
     memberId: roomState.meuMemberId,
-    lights: lanternLights(),
-  }, Math.floor(token.x + 0.5), Math.floor(token.y + 0.5));
+    lights,
+  }, token.x, token.y);
 }
 
 function updateTokenControls(token, syncFields = false) {
@@ -2239,7 +2653,7 @@ function updateTokenControls(token, syncFields = false) {
   if (syncFields && token) {
     byId('token-name').value = token.name;
     byId('token-color').value = token.color;
-    byId('token-size').value = String(token.size || 1);
+    setSelectValue(byId('token-size'), token.size || 1);
     byId('token-render-mode').value = token.renderMode || 'circle';
     byId('token-rotation').value = String(token.rotation || 0);
     byId('token-rotation-value').textContent = `${token.rotation || 0}°`;
@@ -2445,16 +2859,19 @@ function startVoiceMeter() {
   analyser.fftSize = 256;
   source.connect(analyser);
   const samples = new Float32Array(analyser.fftSize);
-  voiceMeter = { context, source, analyser, samples, speaking: false };
+  // 150 ms to start speaking, 500 ms of real silence to stop: short spikes
+  // and pauses no longer flip the indicator (and the light voice event).
+  const activity = voiceActivityTools.createVoiceActivity({ startMs: 150, stopMs: 500 });
+  voiceMeter = { context, source, analyser, samples, speaking: false, activity };
   const sample = () => {
     if (!voiceMeter || !voiceJoined) return;
     analyser.getFloatTimeDomainData(samples);
     const energy = Math.sqrt(samples.reduce((sum, value) => sum + value * value, 0) / samples.length);
     const micEnabled = localAudioStream?.getAudioTracks().some((track) => track.enabled);
-    const speaking = Boolean(micEnabled && energy > 0.035);
-    if (speaking !== voiceMeter.speaking) {
-      voiceMeter.speaking = speaking;
-      socket.emit('voz:falando', { speaking }, () => {});
+    const confirmed = activity.update(energy, micEnabled, performance.now());
+    if (confirmed !== null && confirmed !== voiceMeter.speaking) {
+      voiceMeter.speaking = confirmed;
+      socket.emit('voz:falando', { speaking: confirmed }, () => {});
     }
     voiceMeterFrame = requestAnimationFrame(sample);
   };
@@ -2466,6 +2883,8 @@ function stopVoiceMedia() {
   if (voiceMeterFrame !== null) cancelAnimationFrame(voiceMeterFrame);
   voiceMeterFrame = null;
   if (voiceMeter) {
+    voiceMeter.activity?.reset();
+    if (voiceMeter.speaking && socket.connected) socket.emit('voz:falando', { speaking: false }, () => {});
     voiceMeter.source.disconnect();
     voiceMeter.context.close().catch(() => {});
     voiceMeter = null;
@@ -2489,6 +2908,9 @@ async function joinVoice() {
   voiceDesired = true;
   renderVoiceStatus();
   try {
+    // ICE servers are needed only when actually joining voice; refresh on
+    // demand instead of polling /api/status continuously.
+    await refreshConnection();
     if (desktop) await desktop.requestVoicePermission();
     localAudioStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false });
     await emitAck('voz:entrar', {});
@@ -2556,8 +2978,8 @@ function beginTokenDrag(token, point, pointerId) {
     tokenId: token.id,
     pointerId,
     tokenSize: token.size || 1,
-    offsetX: world.x - (token.x + .5) * boardCamera.CELL_SIZE,
-    offsetY: world.y - (token.y + .5) * boardCamera.CELL_SIZE,
+    offsetX: world.x - (token.x + .5) * cellSize(),
+    offsetY: world.y - (token.y + .5) * cellSize(),
     moved: false,
   };
   dragPosition = { tokenId: token.id, x: token.x, y: token.y };
@@ -2569,8 +2991,8 @@ function updateTokenDrag(point) {
   const world = pointerWorld(point);
   const snap = roomState?.snapToGrid !== false;
   const desired = boardCamera.cellPoint({
-    x: (world.x - interaction.offsetX) / boardCamera.CELL_SIZE - .5,
-    y: (world.y - interaction.offsetY) / boardCamera.CELL_SIZE - .5,
+    x: (world.x - interaction.offsetX) / cellSize() - .5,
+    y: (world.y - interaction.offsetY) / cellSize() - .5,
   }, snap, interaction.tokenSize);
   const token = roomState?.tokens.find((item) => item.id === interaction.tokenId);
   let next = desired;
@@ -2597,7 +3019,16 @@ function updateTokenDrag(point) {
   const now = performance.now();
   if (interaction.moved && now - lastMoveSentAt >= 70) {
     lastMoveSentAt = now;
-    socket.emit('token:mover', { tokenId: interaction.tokenId, x: desired.x, y: desired.y }, () => {});
+    const tokenId = interaction.tokenId;
+    socket.emit('token:mover', { tokenId, x: desired.x, y: desired.y }, (response) => {
+      if (response?.ok || interaction?.type !== 'token' || interaction.tokenId !== tokenId) return;
+      // Stop a drag the server refused instead of leaving it visually stuck.
+      notify(response?.error || 'Movimento não confirmado pelo servidor.', true);
+      interaction = null;
+      dragPosition = null;
+      byId('board').style.cursor = '';
+      queueDraw();
+    });
   }
   queueDraw();
 }
@@ -2610,12 +3041,22 @@ async function finishTokenDrag(cancelled = false) {
   const move = active.moved && !cancelled && active.intent
     ? { tokenId: active.tokenId, x: active.intent.x, y: active.intent.y }
     : null;
-  dragPosition = null;
-  if (move) {
-    try { await emitAck('token:mover', move); }
-    catch (error) { console.warn('Movimento não confirmado pelo servidor:', error.message); }
+  if (!move) {
+    dragPosition = null;
+    queueDraw();
+    return;
   }
-  queueDraw();
+  const finalDrag = dragPosition;
+  try {
+    await emitAck('token:mover', move);
+  } catch (error) {
+    notify(error.message || 'Movimento não confirmado pelo servidor.', true);
+  } finally {
+    // Keep the predicted position until the server confirms (or refuses) so
+    // an intermediate broadcast cannot snap the token backwards.
+    if (dragPosition === finalDrag) dragPosition = null;
+    queueDraw();
+  }
 }
 
 byId('board').addEventListener('pointerdown', (event) => {
@@ -2627,6 +3068,20 @@ byId('board').addEventListener('pointerdown', (event) => {
     startPinch();
     event.preventDefault();
     return;
+  }
+  if (rulerActive) {
+    if (event.button === 2) {
+      cancelRuler();
+      event.preventDefault();
+      return;
+    }
+    if (event.button === 0) {
+      const start = rulerWorldPoint(point);
+      rulerMeasurement = { from: start, to: start, active: true };
+      interaction = { type: 'ruler', pointerId: event.pointerId };
+      event.preventDefault();
+      return;
+    }
   }
 
   const hit = tokenAt(point);
@@ -2687,8 +3142,11 @@ byId('board').addEventListener('pointerdown', (event) => {
     const cell = toCellPoint(pointerWorld(point));
     const instance = handoutInstanceAt(cell);
     if (instance) {
-      if (isMaster) {
-        selectedHandoutInstanceId = instance.id;
+      selectedHandoutInstanceId = instance.id;
+      // Handouts follow the global token rule: anyone moves a visible,
+      // unlocked instance; only the Master administers content/lock/visibility.
+      const movable = isMaster || (!instance.locked && !instance.hidden);
+      if (movable) {
         const corner = { x: instance.x + instance.width, y: instance.y + instance.height };
         const resizing = Math.hypot(cell.x - corner.x, cell.y - corner.y) <= 0.6;
         handoutDrag = {
@@ -2701,6 +3159,10 @@ byId('board').addEventListener('pointerdown', (event) => {
           width: instance.width,
           height: instance.height,
           aspect: instance.width / instance.height,
+          anchorX: cell.x,
+          anchorY: cell.y,
+          moved: false,
+          lastPoint: point,
         };
         interaction = { type: 'handout', pointerId: event.pointerId };
         queueDraw();
@@ -2717,7 +3179,9 @@ byId('board').addEventListener('pointerdown', (event) => {
   } else if (hit) {
     selectedTokenId = hit.id;
     updateTokenControls(hit, true);
-    if (ownedByMe(hit) && event.button === 0 && (isMaster || !hit.locked)) beginTokenDrag(hit, point, event.pointerId);
+    // Moving is not editing: any participant may move a visible, unlocked
+    // token. Ownership only matters for the edit controls.
+    if (event.button === 0 && (isMaster || !hit.locked)) beginTokenDrag(hit, point, event.pointerId);
     else interaction = { type: 'blocked', pointerId: event.pointerId };
   } else {
     selectedTokenId = null;
@@ -2745,13 +3209,21 @@ byId('board').addEventListener('pointermove', (event) => {
     if (!first || !second) return;
     const midpoint = { x: (first.x + second.x) / 2, y: (first.y + second.y) / 2 };
     const distance = Math.max(Math.hypot(first.x - second.x, first.y - second.y), 1);
-    const zoom = Math.max(boardCamera.MIN_ZOOM, Math.min(boardCamera.MAX_ZOOM, interaction.startZoom * distance / interaction.startDistance));
+    const limits = currentCameraLimits();
+    const zoom = Math.max(limits.minZoom, Math.min(limits.maxZoom, interaction.startZoom * distance / interaction.startDistance));
     camera = { zoom, x: midpoint.x - interaction.anchor.x * zoom, y: midpoint.y - interaction.anchor.y * zoom };
     updateZoomLevel();
     queueDraw();
     return;
   }
   if (interaction?.pointerId !== event.pointerId) return;
+  if (interaction.type === 'ruler') {
+    if (rulerMeasurement) {
+      rulerMeasurement.to = rulerWorldPoint(point);
+      queueDraw();
+    }
+    return;
+  }
   if (interaction.type === 'wall-draw') {
     if (!wallDraft) return;
     const cell = toCellPoint(pointerWorld(point));
@@ -2771,6 +3243,8 @@ byId('board').addEventListener('pointermove', (event) => {
     const cell = toCellPoint(pointerWorld(point));
     const dx = cell.x - handoutDrag.startX;
     const dy = cell.y - handoutDrag.startY;
+    if (Math.hypot(cell.x - handoutDrag.anchorX, cell.y - handoutDrag.anchorY) > 0.05) handoutDrag.moved = true;
+    handoutDrag.lastPoint = point;
     if (handoutDrag.mode === 'move') {
       handoutDrag.x = Math.max(0, Math.min(201 - handoutDrag.width, handoutDrag.x + dx));
       handoutDrag.y = Math.max(0, Math.min(201 - handoutDrag.height, handoutDrag.y + dy));
@@ -2824,6 +3298,13 @@ function endPointer(event, cancelled = false) {
     return;
   }
   if (interaction?.pointerId !== event?.pointerId) return;
+  if (interaction.type === 'ruler') {
+    if (rulerMeasurement) rulerMeasurement.active = false;
+    interaction = null;
+    byId('board').style.cursor = rulerActive ? 'crosshair' : '';
+    queueDraw();
+    return;
+  }
   if (interaction.type === 'token') void finishTokenDrag(cancelled);
   else if (interaction.type === 'wall-draw') {
     if (cancelled) wallDraft = null;
@@ -2852,10 +3333,14 @@ function endPointer(event, cancelled = false) {
     const drag = handoutDrag;
     handoutDrag = null;
     interaction = null;
-    if (drag && !cancelled) {
+    if (drag && !cancelled && drag.moved) {
       emitAck('handout:instancia:atualizar', {
         instanceId: drag.instanceId, x: drag.x, y: drag.y, width: drag.width, height: drag.height,
       }).catch((error) => notify(error.message, true));
+    } else if (drag && !cancelled) {
+      // A click without movement keeps the existing actions menu.
+      const instance = (roomState?.handoutInstances || []).find((item) => item.id === drag.instanceId);
+      if (instance) showHandoutActions(instance, drag.lastPoint);
     }
     queueDraw();
   } else {
@@ -2879,7 +3364,12 @@ byId('board').addEventListener('dblclick', (event) => {
 byId('board').addEventListener('pointerleave', () => {
   hoveredDoorId = null;
   byId('door-tooltip').hidden = true;
-  byId('board').style.cursor = '';
+  byId('board').style.cursor = rulerActive ? 'crosshair' : '';
+});
+byId('board').addEventListener('contextmenu', (event) => {
+  if (!rulerActive) return;
+  event.preventDefault();
+  cancelRuler();
 });
 function queueRotationSend(tokenId) {
   if (rotationSends.has(tokenId)) clearTimeout(rotationSends.get(tokenId));
@@ -2897,11 +3387,47 @@ function queueRotationSend(tokenId) {
   }, 180));
 }
 
+window.addEventListener('keydown', (event) => {
+  if (event.key === 'Control') ctrlHeld = true;
+  else if (event.key === 'Meta') metaHeld = true;
+});
+window.addEventListener('keyup', (event) => {
+  if (event.key === 'Control') ctrlHeld = false;
+  else if (event.key === 'Meta') metaHeld = false;
+});
+window.addEventListener('blur', () => { ctrlHeld = false; metaHeld = false; });
+
 byId('board').addEventListener('wheel', (event) => {
   event.preventDefault();
+  const point = canvasPoint(event);
+  const modifierKey = event.ctrlKey || event.metaKey;
+  // Pinch on a trackpad is a wheel event with ctrlKey, but the Ctrl key is not
+  // physically held. It must keep zooming instead of editing grid/token.
+  if (mapControls.isPinchWheel({ ctrlKey: modifierKey, modifierHeld: ctrlHeld || metaHeld })) {
+    zoomBy(Math.exp(-event.deltaY * 0.0015), point);
+    return;
+  }
   const selected = roomState?.tokens.find((token) => token.id === selectedTokenId);
   const isMaster = roomState?.mestre?.memberId === roomState?.meuMemberId;
-  if (selected && ownedByMe(selected) && (isMaster || !selected.locked)) {
+  const tokenEditable = Boolean(selected && ownedByMe(selected) && (isMaster || !selected.locked));
+  const hit = selected ? tokenAt(point) : null;
+  const action = mapControls.wheelAction({
+    ctrlKey: modifierKey,
+    canEditGrid: isMaster,
+    tokenTarget: Boolean(selected && hit && hit.id === selected.id),
+    tokenSelected: Boolean(selected),
+    tokenEditable,
+  });
+  const direction = event.deltaY < 0 ? 1 : -1;
+  if (action === 'grid') {
+    adjustGridSize(direction);
+    return;
+  }
+  if (action === 'token') {
+    adjustTokenSize(selected, direction);
+    return;
+  }
+  if (action === 'rotate') {
     const step = event.deltaY < 0 ? -5 : 5;
     const next = ((tokenRotation(selected) + step) % 360 + 360) % 360;
     rotationPreviews.set(selected.id, Math.round(next * 100) / 100);
@@ -2909,13 +3435,24 @@ byId('board').addEventListener('wheel', (event) => {
     queueRotationSend(selected.id);
     return;
   }
-  const factor = Math.exp(-event.deltaY * 0.0015);
-  zoomBy(factor, canvasPoint(event));
+  zoomBy(Math.exp(-event.deltaY * 0.0015), point);
 }, { passive: false });
 
 byId('zoom-in').addEventListener('click', () => zoomBy(1.2));
 byId('zoom-out').addEventListener('click', () => zoomBy(1 / 1.2));
 byId('zoom-reset').addEventListener('click', () => centerCamera());
+byId('grid-size').addEventListener('input', () => {
+  if (!isMasterView()) return;
+  queueGridSize(Number(byId('grid-size').value));
+});
+byId('grid-size').addEventListener('wheel', (event) => {
+  if (!isMasterView()) return;
+  event.preventDefault();
+  adjustGridSize(event.deltaY < 0 ? 1 : -1);
+}, { passive: false });
+byId('ruler-toggle').addEventListener('click', () => toggleRuler());
+byId('ruler-meters').addEventListener('input', () => { saveRulerPrefs(); queueDraw(); });
+byId('ruler-unit').addEventListener('input', () => { saveRulerPrefs(); queueDraw(); });
 window.addEventListener('keydown', (event) => {
   if (event.code !== 'Space' || /^(INPUT|TEXTAREA|SELECT|BUTTON)$/u.test(document.activeElement?.tagName || '')) return;
   spaceHeld = true;
@@ -2945,6 +3482,11 @@ function isTypingTarget(target) {
 
 function clampMapPoint(point) {
   return { x: Math.max(0, Math.min(201, point.x)), y: Math.max(0, Math.min(201, point.y)) };
+}
+
+function assetIdFromUrl(value) {
+  const match = /^\/assets\/[A-Z0-9]+\/([a-f0-9]{64})\?/u.exec(value || '');
+  return match ? match[1] : null;
 }
 
 function copySelection() {
@@ -2992,10 +3534,12 @@ async function pasteClipboard() {
         name: source.name, color: source.color, size: source.size, x: point.x, y: point.y,
       });
       const isMaster = isMasterView();
+      const sourceAsset = assetIdFromUrl(source.image);
       await emitAck('token:atualizar', {
         tokenId: created.tokenId,
         renderMode: source.renderMode, rotation: source.rotation, flipX: source.flipX, opacity: source.opacity,
         showName: source.showName, borderColor: source.borderColor, borderWidth: source.borderWidth,
+        ...(sourceAsset ? { imageAsset: sourceAsset } : source.image?.startsWith('data:') ? { image: source.image } : {}),
         ...(isMaster ? {
           locked: source.locked, lantern: source.lantern,
           lanternRadius: source.lanternRadius, lanternAngle: source.lanternAngle,
@@ -3093,6 +3637,11 @@ window.addEventListener('keydown', (event) => {
       byId('characters-panel').hidden = true;
       return;
     }
+    if (rulerMeasurement || rulerActive) {
+      if (rulerMeasurement) cancelRuler();
+      else toggleRuler(false);
+      return;
+    }
     polylineAnchor = null;
     selectedWallId = null;
     selectedTokenId = null;
@@ -3147,6 +3696,8 @@ byId('join-form').addEventListener('submit', async (event) => {
   event.preventDefault();
   const button = event.currentTarget.querySelector('button[type=submit]');
   button.disabled = true;
+  sessionReplaced = false;
+  setJoinStatus('Carregando a mesa…');
   try {
     if (sessionStorage.getItem(sessionKey)) throw new Error('Esta aba já está vinculada a uma sala. Recarregue a página para entrar em outra.');
     const name = byId('join-name').value;
@@ -3161,7 +3712,9 @@ byId('join-form').addEventListener('submit', async (event) => {
     sessionStorage.removeItem(pendingJoinKey);
     socket.auth.sessionToken = result.sessionToken;
     showTable(result.state);
+    setJoinStatus('');
   } catch (error) {
+    setJoinStatus('');
     notify(error.message, true);
   } finally {
     button.disabled = false;
@@ -3418,7 +3971,7 @@ byId('token-image-file').addEventListener('change', (event) => {
   const file = event.target.files?.[0];
   event.target.value = '';
   if (!file || !selectedTokenId) return;
-  if (file.size > 20 * 1024 * 1024) return notify('A imagem do token deve ter no máximo 20 MB.', true);
+  if (file.size > MAX_IMAGE_BYTES) return notify('A imagem do token deve ter no máximo 20 MiB.', true);
   if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) return notify('Use uma imagem PNG, JPEG ou WebP.', true);
   const reader = new FileReader();
   reader.onerror = () => notify('Não foi possível ler a imagem do token.', true);
@@ -3521,7 +4074,7 @@ byId('background-file').addEventListener('change', async (event) => {
   const file = event.target.files?.[0];
   event.target.value = '';
   if (!file) return;
-  if (file.size > 20 * 1024 * 1024) return notify('A imagem deve ter no máximo 20 MB.', true);
+  if (file.size > MAX_IMAGE_BYTES) return notify('A imagem deve ter no máximo 20 MiB.', true);
   if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) return notify('Use uma imagem PNG, JPEG ou WebP.', true);
   const reader = new FileReader();
   reader.onerror = () => notify('Não foi possível ler o arquivo.', true);
@@ -3608,6 +4161,12 @@ byId('whatsapp-share').addEventListener('click', async () => {
   } catch (error) { notify(error.message || 'Não foi possível abrir o WhatsApp.', true); }
 });
 
+if (desktop) byId('open-logs').hidden = false;
+byId('open-logs').addEventListener('click', async () => {
+  try { await desktop.openLogs(); }
+  catch (error) { notify(error.message || 'Não foi possível abrir a pasta de logs.', true); }
+});
+
 byId('tunnel-toggle').addEventListener('click', async () => {
   if (!desktop) return;
   const enabled = !connectionInfo?.linkPublico;
@@ -3644,16 +4203,38 @@ byId('theme-toggle').addEventListener('click', () => {
 const savedTheme = localStorage.getItem('vtt.theme');
 if (savedTheme === 'light' || savedTheme === 'dark') document.body.dataset.theme = savedTheme;
 
+function updateTransportBadge() {
+  if (!socket.connected) return;
+  const transport = connectionStatus.transportName(socket.io?.engine?.transport?.name);
+  setConnectionBadge(transport ? `Conectado · ${transport}` : 'Conectado', true);
+}
+
 socket.on('connect', () => {
   clearTimeout(sessionReconnectTimer);
   sessionReconnectTimer = null;
   sessionReconnectDelay = 1000;
-  setConnectionBadge('Conectado', true);
+  // A reconnect may reach a restarted server whose revisions began again.
+  lastRev = null;
+  bufferedDeltas.clear();
+  syncPending = false;
+  updateTransportBadge();
+  // The transport can change from polling to WebSocket after connecting.
+  socket.io.engine.on('upgrade', updateTransportBadge);
   refreshConnection();
   if (voiceDesired && roomState) setTimeout(() => { if (voiceDesired && !voiceJoined) void joinVoice(); }, 250);
 });
-socket.on('disconnect', () => {
-  setConnectionBadge('Reconectando', false);
+socket.on('sessao:substituida', ({ motivo } = {}) => {
+  sessionReplaced = true;
+  sessionStorage.removeItem(sessionKey);
+  socket.auth.sessionToken = undefined;
+  roomState = null;
+  selectedTokenId = null;
+  byId('table-screen').hidden = true;
+  byId('lobby-screen').hidden = false;
+  notify(motivo || 'Sua sessão foi retomada em outra conexão.', true);
+});
+socket.on('disconnect', (reason) => {
+  setConnectionBadge(reason === 'io client disconnect' ? 'Desconectado' : 'Reconectando', false);
   fogQueue = [];
   if (fogFlushTimer !== null) clearTimeout(fogFlushTimer);
   fogFlushTimer = null;
@@ -3679,8 +4260,73 @@ socket.on('connect_error', (error) => {
     notify('Sua sessão expirou (o servidor pode ter reiniciado). Entre novamente.', true);
     return;
   }
-  setConnectionBadge('Sessão desconectada', false);
-  if (error.message) notify(error.message, true);
+  console.warn('Falha de conexão:', error.message || error);
+  setConnectionBadge('Desconectado', false);
+  notify(connectionStatus.connectionErrorLabel(error), true);
+});
+function applyDelta(delta) {
+  if (!roomState || !Array.isArray(delta?.moves)) return;
+  for (const move of delta.moves) {
+    const token = roomState.tokens.find((item) => item.id === move.id);
+    if (token) Object.assign(token, { x: move.x, y: move.y });
+  }
+  if (delta.hist) {
+    roomState.canUndo = delta.hist.canUndo === true;
+    roomState.canRedo = delta.hist.canRedo === true;
+    byId('walls-undo').disabled = !roomState.canUndo;
+    byId('walls-redo').disabled = !roomState.canRedo;
+  }
+  lastRev = delta.rev;
+  queueDraw();
+}
+
+function drainBufferedDeltas() {
+  if (!roomState || !Number.isInteger(lastRev)) return;
+  lastRev = revTools.drain(bufferedDeltas, lastRev, applyDelta);
+}
+
+function requestSync() {
+  if (syncPending || !socket.connected || !roomState) return;
+  syncPending = true;
+  const roomId = roomState.id;
+  emitAck('sala:sincronizar', {}).then((response) => {
+    syncPending = false;
+    if (!response?.state || roomState?.id !== roomId) return;
+    showTable(response.state);
+    drainBufferedDeltas();
+    // A delta newer than the snapshot may still be buffered behind a gap.
+    if (bufferedDeltas.size) requestSync();
+  }).catch((error) => {
+    syncPending = false;
+    notify(error.message || 'Não foi possível sincronizar a sala.', true);
+  });
+}
+
+socket.on('tokens:delta', (delta) => {
+  if (!roomState || !delta || !Number.isInteger(delta.rev)) return;
+  if (delta.roomId && delta.roomId !== roomState.id) return;
+  if (delta.rev <= lastRev) return;
+  if (lastRev === null) {
+    // No baseline yet: keep it until the next snapshot arrives.
+    revTools.buffer(bufferedDeltas, delta);
+    requestSync();
+    return;
+  }
+  if (revTools.classify(delta.rev, lastRev) === 'apply' && !syncPending) {
+    applyDelta(delta);
+    drainBufferedDeltas();
+    return;
+  }
+  revTools.buffer(bufferedDeltas, delta);
+  requestSync();
+});
+socket.on('voz:estado', ({ memberId, speaking } = {}) => {
+  const member = roomState?.members?.find((item) => item.memberId === memberId);
+  if (!member) return;
+  member.speaking = speaking === true;
+  // Update only that member's indicator; no room snapshot.
+  const indicator = byId('member-list').querySelector(`[data-member-id="${memberId}"] .member-voice`);
+  if (indicator) applyVoiceIndicator(indicator, member);
 });
 socket.on('sala:estado', showTable);
 socket.on('token:empurrado', (payload) => {
@@ -3707,13 +4353,18 @@ const roomFromUrl = params.get('sala');
 if (roomFromUrl) byId('join-room').value = roomFromUrl.toUpperCase();
 if (!desktop) byId('desktop-hint').textContent = 'O Mestre precisa criar a sala pelo aplicativo desktop. Este navegador pode entrar como jogador.';
 
-const resizeObserver = new ResizeObserver(drawBoard);
+const resizeObserver = new ResizeObserver(handleBoardResize);
 resizeObserver.observe(byId('board'));
-window.addEventListener('resize', drawBoard);
+window.addEventListener('resize', handleBoardResize);
 window.addEventListener('online', resumeSocketIfNeeded);
 window.addEventListener('pageshow', resumeSocketIfNeeded);
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') resumeSocketIfNeeded();
 });
+loadRulerPrefs();
+byId('grid-size').min = String(boardCamera.MIN_GRID_SPACING);
+byId('grid-size').max = String(boardCamera.MAX_GRID_SPACING);
+// The Master gets real connection/tunnel updates by push from the main
+// process; no periodic /api/status polling.
+desktop?.onConnectionInfo?.((info) => updateConnection(info));
 refreshConnection();
-setInterval(refreshConnection, 5000);

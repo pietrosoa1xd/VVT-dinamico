@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   buildVisibilityGrid, buildVisionLayers, createFogMask, invertFogMask,
-  isCellVisible, isFogCellHidden, lineCells, paintFogCell,
+  isCellVisible, isFogCellHidden, isPointVisible, lanternRadiusForGrid, lineCells, paintFogCell,
 } = require('../lib/vision');
 
 test('máscara vazia não oculta nenhuma célula', () => {
@@ -148,6 +148,52 @@ test('vários tokens do mesmo jogador somam as visões', () => {
   assert.equal(view(15, 15), false, 'entre os dois cones');
 });
 
+test('raio visual da lanterna acompanha o espaçamento do grid em células do mundo', () => {
+  assert.equal(lanternRadiusForGrid(3, 48), 3);
+  assert.equal(lanternRadiusForGrid(3, 96), 6);
+  assert.equal(lanternRadiusForGrid(2, 24), 1);
+  assert.equal(lanternRadiusForGrid(12, 256), 64);
+  assert.equal(lanternRadiusForGrid(3, 0), 3);
+});
+
+test('lanterna convertida mantém a relação com o grid e respeita o Fog', () => {
+  const hiddenMask = paintFogCell(createFogMask(), 8, 5, true);
+  const radius = lanternRadiusForGrid(3, 96);
+  const options = {
+    fogEnabled: true,
+    hiddenMask,
+    role: 'jogador',
+    memberId: 'm1',
+    lights: [{ ownerId: 'm1', x: 5, y: 5, radius, angle: 360, rotation: 0 }],
+  };
+  assert.equal(isCellVisible(options, 7, 5), true, 'célula a 2 casas dentro de raio 6');
+  assert.equal(isCellVisible(options, 8, 5), false, 'Fog continua ocultando');
+  assert.equal(isCellVisible(options, 12, 5), false, 'fora do raio convertido');
+});
+
+test('token em posição fracionária continua visível para si em cone direcional', () => {
+  const options = {
+    fogEnabled: false,
+    hiddenMask: createFogMask(),
+    role: 'jogador',
+    memberId: 'p',
+    lights: [{ ownerId: 'p', x: 10.25, y: 10.25, radius: 1.5, angle: 90, rotation: 0 }],
+  };
+  assert.equal(isPointVisible(options, 10.25, 10.25), true, 'origem do cone é sempre coberta');
+  assert.equal(isPointVisible(options, 10.25, 12.25), false, 'sul fica fora do cone ao norte');
+  assert.equal(isPointVisible(options, 12.25, 10.25), false, 'leste fica fora de 90°');
+});
+
+test('Fog continua ocultando o ponto do token mesmo com lanterna', () => {
+  const hiddenMask = paintFogCell(createFogMask(), 10, 10, true);
+  const options = {
+    fogEnabled: true, hiddenMask, role: 'jogador', memberId: 'p',
+    lights: [{ ownerId: 'p', x: 10.25, y: 10.25, radius: 3, angle: 360, rotation: 0 }],
+  };
+  assert.equal(isPointVisible(options, 10.25, 10.25), false, 'Fog tem precedência');
+  assert.equal(isPointVisible(options, 10.25, 12.25), true, 'fora da célula oculta continua visível');
+});
+
 test('FOV direcional respeita ângulo, rotação e alcance da lanterna', () => {
   const view = (x, y, light) => isCellVisible({
     fogEnabled: false,
@@ -157,6 +203,7 @@ test('FOV direcional respeita ângulo, rotação e alcance da lanterna', () => {
     lights: [{ ownerId: 'p', x: 10, y: 10, radius: 5, angle: 90, rotation: 0, ...light }],
   }, x, y);
 
+  assert.equal(view(10, 10), true, 'a própria célula da lanterna é sempre coberta');
   assert.equal(view(10, 7), true, 'norte está no cone com rotação 0');
   assert.equal(view(11, 9), true, '45 graus está na borda do cone');
   assert.equal(view(13, 10), false, 'leste fica fora de um cone de 90 graus apontando ao norte');

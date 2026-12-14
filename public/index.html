@@ -8,6 +8,13 @@
   <link rel="stylesheet" href="/style.css">
   <script src="/socket.io/socket.io.js" defer></script>
   <script src="/board-camera.js" defer></script>
+  <script src="/map-controls.js" defer></script>
+  <script src="/ruler.js" defer></script>
+  <script src="/state-merge.js" defer></script>
+  <script src="/rev-sequence.js" defer></script>
+  <script src="/join-policy.js" defer></script>
+  <script src="/connection-status.js" defer></script>
+  <script src="/voice-activity.js" defer></script>
   <script src="/invite-url.js" defer></script>
   <script src="/vision.js" defer></script>
   <script src="/walls.js" defer></script>
@@ -51,6 +58,7 @@
             <label for="join-password">Senha <span class="label-hint">se a mesa tiver</span></label>
             <input id="join-password" name="password" type="password" maxlength="64" autocomplete="current-password" placeholder="Senha da sala">
             <button class="primary-button" type="submit">Entrar na sala <span aria-hidden="true">→</span></button>
+            <p id="join-status" class="small-note" role="status" aria-live="polite"></p>
           </form>
         </section>
 
@@ -81,6 +89,7 @@
         </dl>
         <p class="small-note">O túnel só abre quando o Mestre pedir. A mesa local continua ativa se o serviço externo falhar.</p>
         <p id="tunnel-help" class="small-note" hidden></p>
+        <button id="open-logs" class="quiet-button" type="button" hidden>Abrir pasta de logs</button>
       </aside>
     </section>
 
@@ -180,10 +189,19 @@
               <label class="movement-control" for="movement-mode">Movimento
                 <select id="movement-mode"><option value="snap">Snap à grade</option><option value="free">Livre</option></select>
               </label>
+              <label class="movement-control grid-control" for="grid-size" hidden>Grade
+                <input id="grid-size" type="range" min="8" max="256" step="1" value="48" aria-label="Espaçamento entre as linhas da grade">
+                <output id="grid-size-value" aria-live="polite">48</output>
+              </label>
+              <label class="movement-control ruler-unit-control" for="ruler-meters">1 célula =
+                <input id="ruler-meters" type="number" min="0" step="0.5" value="0" aria-label="Unidade de jogo por célula">
+                <input id="ruler-unit" maxlength="6" value="m" aria-label="Nome da unidade de distância">
+              </label>
               <div class="zoom-controls" aria-label="Controles de zoom">
                 <button id="zoom-out" class="tool-button" type="button" aria-label="Diminuir zoom" title="Diminuir zoom">−</button>
                 <output id="zoom-level" aria-live="polite">100%</output>
                 <button id="zoom-in" class="tool-button" type="button" aria-label="Aumentar zoom" title="Aumentar zoom">＋</button>
+                <button id="ruler-toggle" class="tool-button" type="button" aria-pressed="false" title="Medir distâncias no mapa">Régua</button>
                 <button id="zoom-reset" class="tool-button" type="button">Centralizar</button>
               </div>
             </div>
@@ -191,12 +209,15 @@
           </div>
           <div class="canvas-wrap"><canvas id="board" tabindex="0" role="img" aria-label="Mapa quadriculado. Arraste áreas vazias para navegar e tokens autorizados para movê-los."></canvas>
             <div id="tool-popup" class="tool-popup" role="status" aria-live="polite" hidden></div>
+            <div id="ruler-readout" class="ruler-readout" role="status" aria-live="polite" hidden></div>
             <div id="door-tooltip" class="door-tooltip" hidden></div>
             <div id="handout-actions" class="handout-actions" hidden>
               <strong id="handout-actions-title"></strong>
               <button id="handout-actions-open" class="quiet-button" type="button">Abrir</button>
               <button id="handout-actions-store" class="quiet-button" type="button">Guardar no inventário</button>
               <button id="handout-actions-share" class="quiet-button" type="button">Compartilhar</button>
+              <button id="handout-actions-lock" class="quiet-button" type="button" hidden>Bloquear</button>
+              <button id="handout-actions-hide" class="quiet-button" type="button" hidden>Ocultar</button>
             </div>
             <div id="shortcuts-panel" class="shortcuts-panel" role="dialog" aria-label="Atalhos do editor" hidden>
               <div class="shortcuts-heading"><h2>Atalhos do editor</h2><button id="shortcuts-close" class="quiet-button" type="button" aria-label="Fechar atalhos">×</button></div>
@@ -290,7 +311,7 @@
                   <label for="character-token-image">Imagem <input id="character-token-image" type="file" accept="image/png,image/jpeg,image/webp"></label>
                   <div class="character-token-row">
                     <label for="character-token-color">Cor <input id="character-token-color" type="color" value="#d7a95b"></label>
-                    <label for="character-token-size">Tamanho <select id="character-token-size"><option value="0.5">½</option><option value="1" selected>1</option><option value="1.5">1½</option><option value="2">2</option><option value="3">3</option></select></label>
+                    <label for="character-token-size">Tamanho <select id="character-token-size"><option value="0.5">½</option><option value="1" selected>1</option><option value="1.5">1½</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="8">8</option><option value="10">10</option><option value="15">15</option><option value="20">20</option><option value="30">30</option><option value="50">50</option></select></label>
                     <label for="character-token-render">Exibição <select id="character-token-render"><option value="circle">Circular</option><option value="body">Corpo inteiro</option></select></label>
                   </div>
                   <div class="character-token-actions">
@@ -303,6 +324,7 @@
               </div>
               <div class="character-editor-actions">
                 <button id="character-save" class="quiet-button" type="button">Salvar ficha</button>
+                <button id="character-duplicate" class="quiet-button" type="button">Duplicar</button>
                 <button id="character-remove" class="quiet-button" type="button">Excluir</button>
               </div>
               <p id="character-editor-note" class="small-note"></p>
@@ -344,7 +366,7 @@
               <label class="token-name-control" for="token-name">Token <input id="token-name" maxlength="16" value="Aventureiro" aria-label="Nome do token"></label>
               <label class="color-control" for="token-color">Cor <input id="token-color" type="color" value="#d7a95b" aria-label="Cor do token"></label>
               <label class="token-size-control" for="token-size">Tamanho
-                <select id="token-size" aria-label="Tamanho do token"><option value="0.5">½</option><option value="1" selected>1</option><option value="1.5">1½</option><option value="2">2</option><option value="3">3</option></select>
+                <select id="token-size" aria-label="Tamanho do token"><option value="0.5">½</option><option value="1" selected>1</option><option value="1.5">1½</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="8">8</option><option value="10">10</option><option value="15">15</option><option value="20">20</option><option value="30">30</option><option value="50">50</option></select>
               </label>
               <button id="add-token" class="tool-button" type="button"><span aria-hidden="true">＋</span> Token</button>
               <button id="token-update" class="tool-button" type="button" disabled><span aria-hidden="true">✓</span> Salvar</button>

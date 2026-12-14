@@ -179,7 +179,7 @@ test('handouts: biblioteca privada, instância no mapa, cópia no inventário e 
   assert.equal(instance.ok, true);
   const lateMap = await joinRoom(server, room.roomId, 'Tardio2');
   assert.equal(lateMap.result.state.handoutInstances.length, 1);
-  assert.equal(lateMap.result.state.handoutAssets[0].image, PNG);
+  assert.match(lateMap.result.state.handoutAssets[0].image, /^\/assets\//u);
   assert.equal((await emit(ana, 'handout:instancia:criar', { handoutId: handout.handoutId })).ok, false);
 
   assert.equal((await emit(ana, 'handout:guardar', { handoutId: handout.handoutId, characterId: character.characterId })).ok, true);
@@ -243,4 +243,33 @@ test('limite de imagens usa referências reais: inventário vazio não consome e
   assert.equal(roomState.characterImageBytes, single, 'imagem compartilhada conta uma vez');
   master.close();
   ana.close();
+});
+
+test('personagem duplicado mantém imagem independente e persiste no ACM', async (t) => {
+  const server = await startTestServer(t);
+  const { socket: master, room } = await createMaster(server);
+  const original = await emit(master, 'personagem:criar', {
+    name: 'Mago', image: PNG,
+    tokenConfig: { color: '#aa55cc', size: 10, renderMode: 'body' },
+  });
+  const copy = await emit(master, 'personagem:duplicar', { characterId: original.characterId });
+  assert.equal(copy.ok, true);
+  assert.notEqual(copy.characterId, original.characterId);
+  const roomState = server.rooms.get(room.roomId);
+  assert.match(roomState.characters.get(copy.characterId).name, /\(cópia\)$/u);
+  assert.equal(roomState.characters.get(copy.characterId).image, PNG);
+  assert.equal(roomState.characters.get(copy.characterId).tokenConfig.size, 10);
+  assert.equal(roomState.characters.get(copy.characterId).tokenId, null);
+
+  // Changing or deleting the original image must not break the copy.
+  await emit(master, 'personagem:atualizar', { characterId: original.characterId, image: null });
+  assert.equal(roomState.characters.get(original.characterId).image, null);
+  assert.equal(roomState.characters.get(copy.characterId).image, PNG);
+  await emit(master, 'personagem:remover', { characterId: original.characterId });
+  assert.equal(roomState.characters.get(copy.characterId).image, PNG);
+
+  const archive = server.exportAcm(master.id);
+  const restored = require('../lib/acm').parseAcm(archive);
+  assert.equal(restored.characters.find((character) => character.id === copy.characterId).image, PNG);
+  master.close();
 });

@@ -4,9 +4,13 @@ const { app, BrowserWindow, clipboard, dialog, ipcMain, session, shell } = requi
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { createVttServer } = require('./server');
+const { createLogger } = require('./lib/logger');
+const { MAX_ARCHIVE_BYTES } = require('./lib/acm');
 
 let server;
 let mainWindow;
+let logger;
+let logDirectory;
 let quitting = false;
 let voicePermissionUntil = 0;
 
@@ -41,6 +45,14 @@ function createWindow() {
   mainWindow.loadURL(`http://127.0.0.1:${server.port}`);
   mainWindow.on('closed', () => { mainWindow = null; });
 }
+
+ipcMain.handle('vtt:open-logs', async (event) => {
+  assertMainWindow(event.sender);
+  if (!logDirectory) throw new Error('Pasta de logs ainda não disponível.');
+  const error = await shell.openPath(logDirectory);
+  if (error) throw new Error(error);
+  return { opened: true };
+});
 
 ipcMain.handle('vtt:connection-info', (event) => {
   assertMainWindow(event.sender);
@@ -81,9 +93,11 @@ ipcMain.handle('vtt:share-whatsapp', async (event, message) => {
 });
 
 ipcMain.handle('vtt:save-acm', async (event, socketId) => {
+  // The heavy ZIP work runs in a worker inside the server.
+
   assertMainWindow(event.sender);
   if (typeof socketId !== 'string') throw new Error('Conexão do Mestre inválida.');
-  const archive = server.exportAcm(socketId);
+  const archive = await server.exportAcmAsync(socketId);
   const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
     title: 'Salvar Mesa',
     defaultPath: 'Mesa.acm',
@@ -108,14 +122,25 @@ ipcMain.handle('vtt:load-acm', async (event, socketId) => {
   if (canceled || !filePaths[0]) return { canceled: true };
   const filePath = filePaths[0];
   const info = await fs.stat(filePath);
-  if (!info.isFile() || info.size > 100 * 1024 * 1024) throw new Error('O arquivo ACM excede 100 MB.');
+  if (!info.isFile() || info.size > MAX_ARCHIVE_BYTES) throw new Error('O arquivo ACM excede 100 MiB.');
   const archive = await fs.readFile(filePath);
-  const state = server.importAcm(socketId, archive);
+  const state = await server.importAcmAsync(socketId, archive);
   return { loaded: true, fileName: path.basename(filePath), state };
 });
 
 app.whenReady().then(async () => {
-  server = await createVttServer();
+  logDirectory = path.join(app.getPath('userData'), 'logs');
+  logger = createLogger({
+    directory: logDirectory,
+    // Full IPs require an explicit diagnostic opt-in.
+    allowFullIp: process.env.VTT_LOG_FULL_IP === '1',
+  });
+  server = await createVttServer({
+    logger,
+    onConnectionInfo: (info) => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('vtt:conexao', info);
+    },
+  });
   const ownOrigin = `http://127.0.0.1:${server.port}`;
   session.defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin) => (
     permission === 'media' && Date.now() < voicePermissionUntil
@@ -146,5 +171,5 @@ app.on('before-quit', (event) => {
   if (quitting || !server) return;
   event.preventDefault();
   quitting = true;
-  server.close().finally(() => app.exit(0));
+  Promise.allSettled([server.close(), logger?.close()]).finally(() => app.exit(0));
 });

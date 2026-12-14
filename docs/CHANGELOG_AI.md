@@ -1,5 +1,67 @@
 # Alterações da implementação
 
+## F6 + F4: transporte, status e imagens como assets HTTP — 2026-12-14
+
+- F6: indicador de transporte (WebSocket/polling) atualizado também após upgrade, mensagens de erro de conexão amigáveis (detalhes técnicos só no console), remoção do polling de `/api/status` a cada 5 s e push de conexão/túnel do processo principal ao Mestre via IPC (`vtt:conexao`, exposto pelo preload). ICE servers continuam sendo consultados sob demanda ao entrar na voz. O transporte padrão do Socket.IO foi mantido porque não havia túneis reais para validar forçar WebSocket.
+- F4: imagens de fundo, tokens, personagens, inventário e handouts passaram a viajar como URLs curtas assinadas por membro, com bytes servidos por `GET /assets/:roomId/:assetId`. O armazenamento por sala usa SHA-256, deduplica conteúdo, valida MIME e tamanho, revalida visibilidade a cada requisição, responde com ETag/304 e `private, no-cache`. O formato ACM não mudou: as entidades mantêm Data URLs internamente e a conversão acontece na fronteira do snapshot. Limpeza remove assets órfãos; o renderer preserva imagens por ID e não devolve URLs ao servidor.
+- Testes: `transport.test.js`, `connection-status.test.js`, `assets.test.js`, `asset-access.test.js`, ACM/tokens/personagens e suíte completa executados nesta rodada.
+
+## F8 + F7: IP real no limite de entrada e recuperação de túneis — 2026-12-14
+
+- F8: `lib/client-ip.js` normaliza IPv4/IPv6/mapeado/porta e só confia em `cf-connecting-ip`/`x-forwarded-for` quando o peer TCP é loopback (túnel local); conexões externas usam o endereço observado. O limite de entrada passou a contar falhas por IP (20/min, janela expirada é limpa) em vez de todas as tentativas; entradas válidas e retomadas de sessão não consomem o orçamento.
+- F7: `TunnelManager` ganhou health check do link público (20 s, timeout, sem sobreposição, três falhas consecutivas), recuperação com backoff e limite de tentativas, reinício do cloudflared antes do fallback, erro transitório do LocalTunnel sem encerrar o worker e diagnóstico de provedor/status/última verificação/falhas/trocas de provedor e URL. A interface do Mestre mostra esses dados e recomenda o cloudflared quando o LocalTunnel está ativo.
+- Testes: `rate-limit.test.js`, `client-ip.test.js`, `join-limiter.test.js`, `tunnel.test.js` e `tunnel-recovery.test.js` aprovados. Suíte completa executada nesta rodada.
+
+## F3 + F5: entrada única e retomada de sessão — 2026-12-14
+
+- F3: `attachSocket` aceita `emitState:false`; `sala:entrar`/`sala:criar` devolvem o estado apenas no ACK, sem emitir de novo. A mensagem de entrada é incluída nesse ACK e excluída do broadcast extra. Repetições com o mesmo `joinRequestId` são idempotentes; enquanto a primeira entrada autentica, a segunda recebe `{pending:true}` e não retransmite o snapshot. O cliente usa timeout de 30 s para entrada, espera controlada até 90 s e não repete imediatamente enquanto o socket continua conectado; a política está em `lib/join-policy.js`.
+- F5: a conexão mais recente com sessão válida assume o socket antigo (`sessao:substituida` + desconexão) sem esperar o timeout de ~44 s. O socket antigo é associado ao novo antes de ser desconectado, então seu `disconnect` atrasado não desmarca o jogador que retornou. A mensagem de desconexão é adiada por 9 s (configurável) e cancelada ao reconectar. Expulsão/revogação continuam invalidando a sessão e impedindo retomada.
+- Testes: `entry.test.js`, `join-policy.test.js`, `session-takeover.test.js`, `reconnect.test.js`, `auth.test.js` e `expulsion.test.js` aprovados. Suíte completa executada nesta rodada.
+
+## F1 + F2: snapshots enxutos e movimento por deltas — 2026-12-14
+
+- F1: snapshots incrementais omitem chat e máscara do Fog por padrão (eventos que os alteram passam `includeMessages`/`includeFog`); imagens de inventário são omitidas sem `includeCharacterImages`, com `hasImage` e remontagem no cliente por `characterId:itemId`; orçamento de 32 MiB por sala para imagens de personagens, itens e handouts, com contagem deduplicada e validação em criação, duplicação, atualização, substituição, remoção e compartilhamento.
+- F2: `room.rev` monotônica em todo broadcast/delta; movimento emite `tokens:delta` com posições finais autoritativas, empurrões e flags de histórico; cliente aplica apenas a próxima revisão, bufferiza e recupera lacunas com `sala:sincronizar`; movimentos consecutivos do mesmo token agrupam um único desfazer (1 s), incluindo empurrões.
+- Testes: 207 no total, 205 aprovados; as 2 falhas antigas de handouts em `tests/characters.test.js` permanecem. Convergência exercitada com 1.000 movimentos entre três clientes; delta de movimento ≤ 300 bytes e snapshot incremental < 40 KB. Validação manual em Electron pendente.
+
+## Token travando ao soltar e visibilidade da lanterna — 2026-12-13
+
+- Causa do travamento: `tokenAt` filtrava por `tokenVisibleToMe`, que consultava a célula inteira (`floor`) contra o centro da lanterna. Com posição fracionária e cone direcional, a própria célula do token podia ficar fora do cone, deixando o token desenhado mas não selecionável. A checagem passou a usar o ponto exato (`isPointVisible`), com Fog ainda aplicado à célula.
+- Token selecionado e tokens do próprio jogador ignoram o cone da lanterna na interação (`ignoresLanternCone`), para que mover ou acender a lanterna não remova a própria possibilidade de interação.
+- O arraste mantém a posição prevista até o ACK do movimento final; rejeições do servidor agora são exibidas em vez de silenciadas, e um erro no meio do arraste encerra o estado de drag.
+- Redimensionar o token durante o arraste atualiza o footprint usado pela predição local de colisão.
+- Testes: 187 no total, 185 aprovados; as 2 falhas antigas de handouts em `tests/characters.test.js` permanecem. Validação manual em Electron pendente.
+
+## Regra global de movimentação, lanternas e handouts móveis — 2026-12-13
+
+- Movimentação separada de edição: o renderer deixou de exigir `ownedByMe` para arrastar; qualquer participante move token visível e desbloqueado, e o servidor já aceitava essa regra (mantendo a checagem de visibilidade de personagem e bloqueio).
+- Corrigida a lanterna em cone direcional: o centro da luz voltou a usar a convenção de célula do módulo de visão (inteiro = centro da célula), então a própria célula do token nunca fica fora do cone. O raio visual continua convertido pelo espaçamento do grid.
+- Handouts no mapa ganharam `locked` e `hidden` (opcionais no ACM, padrão falso). Qualquer participante move uma instância visível e desbloqueada; criar, editar, bloquear, ocultar e excluir continuam exclusivos do Mestre. Instâncias ocultas não são enviadas aos jogadores.
+- A movimentação de instâncias passou a ser enviada ao servidor somente após arraste real; clique sem movimento mantém o menu de ações.
+- Testes: 183 no total, 181 aprovados; as 2 falhas antigas de handouts em `tests/characters.test.js` permanecem.
+
+## Escala do grid, tokens grandes, cópia de personagem e lanternas — 2026-12-13
+
+- O controle de grid voltou a ser espaçamento visual das linhas (8–256, padrão 48), separado da unidade de coordenadas do mundo (48 unidades fixas). Ele não altera imagem, câmera, tokens, paredes, Fog ou colisões; o valor continua no campo ACM `map.grid.cellSize` e no snapshot `gridSpacing`.
+- Tokens agora aceitam até 50 células (limite de capacidade do mundo 201×201), em passos de 0,25, com o mesmo fluxo de colisão, snap, sincronização e persistência ACM.
+- Duplicação de personagem copia ficha, inventário, botões, configuração de token e imagem por valor; a cópia continua válida ao alterar/excluir a imagem do original. Copiar/colar token também preserva a imagem.
+- A prévia do cone de lanterna do Mestre passou a ser desenhada em coordenadas de mundo (antes misturava coordenadas de tela com a transformação da câmera). O raio configurado em células visuais é convertido para células do mundo antes de calcular visão/Fog.
+- Testes: suíte completa executada; as duas falhas antigas de handouts em `tests/characters.test.js` permanecem. Validação manual em Electron pendente.
+
+## Correção dos controles de wheel, grid e token — 2026-12-13
+
+- Causa da regressão do zoom: `map-controls.js` e `ruler.js` eram referenciados pelo HTML, mas não tinham rota no servidor; o 404 deixava `window.VttMapControls` indefinido e o handler de `wheel` falhava antes de chamar o zoom. As rotas foram adicionadas e um teste HTTP verifica os dois scripts.
+- `Ctrl + scroll` agora é automático, sem checkbox: sobre o token selecionado redimensiona o token; sobre o restante do mapa ajusta a grade. Fora desses casos o scroll normal continua no zoom/rotação.
+- Pinch de trackpad (wheel com `ctrlKey` sem a tecla Ctrl fisicamente pressionada) continua sendo zoom, em vez de redimensionar grid/token.
+- A régua continua com um único botão de ativar/desativar e limpa qualquer interação pendente ao ser desligada.
+
+## Grid redimensionável, tokens e régua — 2026-12-13
+
+- Tamanho da célula configurável pelo Mestre (16–128, padrão 48), com controle na barra, teclado e `Ctrl + scroll` quando o contexto de grade está ativo. O evento `mapa:grade` sincroniza a sala e o valor entra no ACM existente (`map.grid.cellSize`). A mudança escala o mundo sem alterar `camera.zoom`; coordenadas de célula, snap e colisões continuam iguais.
+- `Ctrl + scroll` com token selecionado e editável redimensiona o token em passos de 0,25 célula (0,5–3), preservando a posição, mostrando o valor e sincronizando por `token:atualizar`. Sem contexto, o scroll mantém rotação/zoom como antes.
+- Ferramenta **Régua**: arraste no mapa para medir distâncias em células e na unidade configurada (metros por célula), com diagonais, snap opcional ao centro da célula, leitura ao vivo, cancelamento por Escape ou botão direito e desenho na transformação de mundo da câmera.
+- Testes: 172 no total, 170 aprovados; as 2 falhas de handouts em `tests/characters.test.js` já existiam. Validação visual no Electron e gestos touch ainda pendentes.
+
 ## Morgan — Etapa 2: inventário, dados de ficha e handouts — 2026-12-12
 
 - Movimentação: qualquer participante pode mover token visível; personagens ocultos continuam protegidos e mover não concede edição. Validação no servidor.

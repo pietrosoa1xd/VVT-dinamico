@@ -6,6 +6,7 @@ const {
   characterVisibleTo, defaultFields, validateCharacterDiceButtons, validateCharacterImage, validateCharacterName,
   validateFields, validateInventory, validateTokenConfig, validateVisibility,
 } = require('../lib/character');
+const { MAX_TOKEN_SIZE } = require('../lib/board-camera');
 
 const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jXXcAAAAASUVORK5CYII=';
 
@@ -43,7 +44,9 @@ test('configuração do token e imagem do personagem são validadas', () => {
   assert.deepEqual(validateTokenConfig(undefined), { color: '#D7A95B', size: 1, renderMode: 'circle' });
   assert.deepEqual(validateTokenConfig({ color: '#44aa77', size: 1.5, renderMode: 'body' }),
     { color: '#44AA77', size: 1.5, renderMode: 'body' });
-  assert.throws(() => validateTokenConfig({ size: 9 }), /tamanho/iu);
+  assert.throws(() => validateTokenConfig({ size: MAX_TOKEN_SIZE + 1 }), /tamanho/iu);
+  assert.throws(() => validateTokenConfig({ size: 1.1 }), /tamanho/iu);
+  assert.equal(validateTokenConfig({ size: 10 }).size, 10);
   assert.throws(() => validateTokenConfig({ renderMode: 'sprite' }), /exibição/iu);
   assert.equal(validateCharacterImage(null), null);
   assert.equal(validateCharacterImage(PNG), PNG);

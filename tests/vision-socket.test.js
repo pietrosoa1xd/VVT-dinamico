@@ -7,29 +7,52 @@ const { isFogCellHidden } = require('../lib/vision');
 
 test('cliente recebe os helpers de visÃ£o, paredes e corpo inteiro pela origem local', async (t) => {
   const server = await startTestServer(t);
-  const [htmlResponse, visionResponse, wallsResponse, tokenRenderResponse] = await Promise.all([
+  const [htmlResponse, visionResponse, wallsResponse, tokenRenderResponse, mapControlsResponse, rulerResponse, stateMergeResponse, revSequenceResponse, joinPolicyResponse] = await Promise.all([
     fetch(`http://127.0.0.1:${server.port}/`),
     fetch(`http://127.0.0.1:${server.port}/vision.js`),
     fetch(`http://127.0.0.1:${server.port}/walls.js`),
     fetch(`http://127.0.0.1:${server.port}/token-render.js`),
+    fetch(`http://127.0.0.1:${server.port}/map-controls.js`),
+    fetch(`http://127.0.0.1:${server.port}/ruler.js`),
+    fetch(`http://127.0.0.1:${server.port}/state-merge.js`),
+    fetch(`http://127.0.0.1:${server.port}/rev-sequence.js`),
+    fetch(`http://127.0.0.1:${server.port}/join-policy.js`),
   ]);
   assert.equal(htmlResponse.status, 200);
   assert.equal(visionResponse.status, 200);
   assert.equal(wallsResponse.status, 200);
   assert.equal(tokenRenderResponse.status, 200);
-  const [html, script, wallsScript, tokenRenderScript] = await Promise.all([
+  assert.equal(mapControlsResponse.status, 200, 'map-controls.js precisa ser servido ao cliente');
+  assert.equal(rulerResponse.status, 200, 'ruler.js precisa ser servido ao cliente');
+  assert.equal(stateMergeResponse.status, 200, 'state-merge.js precisa ser servido ao cliente');
+  assert.equal(revSequenceResponse.status, 200, 'rev-sequence.js precisa ser servido ao cliente');
+  assert.equal(joinPolicyResponse.status, 200, 'join-policy.js precisa ser servido ao cliente');
+  const [html, script, wallsScript, tokenRenderScript, mapControlsScript, rulerScript, stateMergeScript, revSequenceScript, joinPolicyScript] = await Promise.all([
     htmlResponse.text(), visionResponse.text(), wallsResponse.text(), tokenRenderResponse.text(),
+    mapControlsResponse.text(), rulerResponse.text(), stateMergeResponse.text(), revSequenceResponse.text(),
+    joinPolicyResponse.text(),
   ]);
   assert.match(html, /<script src="\/vision\.js" defer><\/script>/u);
   assert.match(html, /<script src="\/walls\.js" defer><\/script>/u);
   assert.match(html, /<script src="\/token-render\.js" defer><\/script>/u);
+  assert.match(html, /<script src="\/map-controls\.js" defer><\/script>/u);
+  assert.match(html, /<script src="\/ruler\.js" defer><\/script>/u);
   assert.match(html, /id="vision-admin-controls"/u);
   assert.match(html, /id="wall-admin-controls"/u);
   assert.match(html, /id="token-render-mode"/u);
   assert.match(html, /id="clear-fog"/u);
+  assert.match(html, /id="ruler-toggle"/u);
   assert.match(script, /buildVisionLayers/u);
   assert.match(wallsScript, /tokenPathHitsWall/u);
   assert.match(tokenRenderScript, /bodyImageRect/u);
+  assert.match(mapControlsScript, /wheelAction/u);
+  assert.match(rulerScript, /rulerPoint/u);
+  assert.match(stateMergeScript, /mergeInventoryImages/u);
+  assert.match(revSequenceScript, /acceptSnapshot/u);
+  assert.match(joinPolicyScript, /retryDelay/u);
+  assert.match(html, /<script src="\/state-merge\.js" defer><\/script>/u);
+  assert.match(html, /<script src="\/rev-sequence\.js" defer><\/script>/u);
+  assert.match(html, /<script src="\/join-policy\.js" defer><\/script>/u);
 });
 
 function waitForState(socket, predicate) {
