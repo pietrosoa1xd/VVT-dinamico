@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, clipboard, dialog, ipcMain, session, shell } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, ipcMain, shell } = require('electron');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { createVttServer } = require('./server');
@@ -12,7 +12,6 @@ let mainWindow;
 let logger;
 let logDirectory;
 let quitting = false;
-let voicePermissionUntil = 0;
 
 function assertMainWindow(sender) {
   if (!mainWindow || sender !== mainWindow.webContents) throw new Error('Solicitação não autorizada.');
@@ -63,12 +62,6 @@ ipcMain.handle('vtt:create-room-ticket', (event, socketId) => {
   assertMainWindow(event.sender);
   if (typeof socketId !== 'string') throw new Error('Conexão inválida.');
   return server.issueHostTicket(socketId);
-});
-
-ipcMain.handle('vtt:voice-permission', (event) => {
-  assertMainWindow(event.sender);
-  voicePermissionUntil = Date.now() + 5000;
-  return true;
 });
 
 ipcMain.handle('vtt:copy-text', (event, text) => {
@@ -128,6 +121,40 @@ ipcMain.handle('vtt:load-acm', async (event, socketId) => {
   return { loaded: true, fileName: path.basename(filePath), state };
 });
 
+ipcMain.handle('vtt:export-map-acm', async (event, socketId, mapId) => {
+  assertMainWindow(event.sender);
+  if (typeof socketId !== 'string' || typeof mapId !== 'string') throw new Error('Conexão do Mestre inválida.');
+  const archive = await server.exportMapAcm(socketId, mapId);
+  const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+    title: 'Exportar Mapa',
+    defaultPath: 'Mapa.acm',
+    buttonLabel: 'Salvar mapa',
+    filters: [{ name: 'Arquivo Compilado de Mesa', extensions: ['acm'] }],
+  });
+  if (canceled || !filePath) return { canceled: true };
+  const destination = filePath.toLowerCase().endsWith('.acm') ? filePath : `${filePath}.acm`;
+  await fs.writeFile(destination, archive, { flag: 'w' });
+  return { saved: true, fileName: path.basename(destination) };
+});
+
+ipcMain.handle('vtt:import-map-acm', async (event, socketId) => {
+  assertMainWindow(event.sender);
+  if (typeof socketId !== 'string') throw new Error('Conexão do Mestre inválida.');
+  const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+    title: 'Importar Mapa',
+    buttonLabel: 'Importar mapa',
+    properties: ['openFile'],
+    filters: [{ name: 'Arquivo Compilado de Mesa', extensions: ['acm'] }],
+  });
+  if (canceled || !filePaths[0]) return { canceled: true };
+  const filePath = filePaths[0];
+  const info = await fs.stat(filePath);
+  if (!info.isFile() || info.size > MAX_ARCHIVE_BYTES) throw new Error('O arquivo ACM excede 100 MiB.');
+  const archive = await fs.readFile(filePath);
+  const result = await server.importMapAcm(socketId, archive);
+  return { imported: true, fileName: path.basename(filePath), ...result };
+});
+
 app.whenReady().then(async () => {
   logDirectory = path.join(app.getPath('userData'), 'logs');
   logger = createLogger({
@@ -140,19 +167,6 @@ app.whenReady().then(async () => {
     onConnectionInfo: (info) => {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('vtt:conexao', info);
     },
-  });
-  const ownOrigin = `http://127.0.0.1:${server.port}`;
-  session.defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin) => (
-    permission === 'media' && Date.now() < voicePermissionUntil
-      && webContents === mainWindow?.webContents && requestingOrigin === ownOrigin
-  ));
-  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
-    const requestingUrl = details?.requestingUrl || webContents.getURL();
-    const audioOnly = Array.isArray(details?.mediaTypes)
-      && details.mediaTypes.includes('audio')
-      && !details.mediaTypes.includes('video');
-    callback(permission === 'media' && audioOnly && Date.now() < voicePermissionUntil
-      && webContents === mainWindow?.webContents && requestingUrl.startsWith(`${ownOrigin}/`));
   });
   createWindow();
   app.on('activate', () => {

@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createMaster, emit, joinRoom, startTestServer } = require('./helpers');
+const { GIF, gifBytes } = require('./gif-fixture');
 
 const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jXXcAAAAASUVORK5CYII=';
 const PNG_2 = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
@@ -118,4 +119,41 @@ test('handout ocultado deixa de autorizar a URL já entregue ao jogador', async 
   assert.equal((await fetchAsset(server, playerUrl)).response.status, 404);
   master.close();
   player.close();
+});
+
+test('tokens com GIF animado são servidos como image/gif e marcados para animação', async (t) => {
+  const server = await startTestServer(t);
+  const { socket: master, room } = await createMaster(server);
+  const first = await emit(master, 'token:add', { name: 'Slime', x: 2, y: 2, color: '#55aa55' });
+  const second = await emit(master, 'token:add', { name: 'Geleia', x: 8, y: 2, color: '#aa5555' });
+  const still = await emit(master, 'token:add', { name: 'Pedra', x: 14, y: 2, color: '#888888' });
+  await emit(master, 'token:atualizar', { tokenId: first.tokenId, image: GIF });
+  await emit(master, 'token:atualizar', { tokenId: second.tokenId, image: GIF });
+  await emit(master, 'token:atualizar', { tokenId: still.tokenId, image: PNG });
+  // Rotation, scale and position are independent of the image format.
+  assert.equal((await emit(master, 'token:atualizar', { tokenId: first.tokenId, rotation: 45, size: 2 })).ok, true);
+  assert.equal((await emit(master, 'token:mover', { tokenId: first.tokenId, x: 2, y: 12 })).ok, true);
+
+  const { socket: viewer, result } = await joinRoom(server, room.roomId, 'Observador');
+  const find = (state, id) => state.tokens.find((item) => item.id === id);
+  const animated = find(result.state, first.tokenId);
+  assert.equal(animated.imageAnimated, true);
+  assert.equal(find(result.state, second.tokenId).imageAnimated, true, 'vários GIFs ao mesmo tempo');
+  assert.equal(find(result.state, still.tokenId).imageAnimated, false, 'imagem estática não entra no loop');
+  assert.equal(animated.rotation, 45);
+  assert.equal(animated.size, 2);
+  assert.equal(animated.x, 2);
+  assert.equal(animated.y, 12);
+
+  const fetched = await fetchAsset(server, animated.image);
+  assert.equal(fetched.response.status, 200);
+  assert.equal(fetched.response.headers.get('content-type'), 'image/gif');
+  assert.deepEqual(fetched.bytes, gifBytes(), 'bytes originais, sem achatar quadros');
+
+  // Reconnection/re-sync carries the same flag and the untouched asset.
+  const resync = await emit(viewer, 'sala:sincronizar', {});
+  assert.equal(find(resync.state, first.tokenId).imageAnimated, true);
+  assert.equal(find(resync.state, first.tokenId).image, animated.image);
+  master.close();
+  viewer.close();
 });

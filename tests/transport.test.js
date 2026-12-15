@@ -13,9 +13,9 @@ const waitFor = async (predicate, timeoutMs = 2000) => {
   return false;
 };
 
-test('módulos de status e atividade de voz são servidos ao cliente', async (t) => {
+test('módulos de status de conexão são servidos ao cliente', async (t) => {
   const server = await startTestServer(t);
-  for (const file of ['connection-status.js', 'voice-activity.js']) {
+  for (const file of ['connection-status.js', 'animation-scheduler.js']) {
     const response = await fetch(`http://127.0.0.1:${server.port}/${file}`);
     assert.equal(response.status, 200, file);
   }

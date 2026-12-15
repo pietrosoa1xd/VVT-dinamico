@@ -205,7 +205,7 @@
   - A tecla `L` ligou/desligou a lanterna do token selecionado; fora do alcance ficou escuro e desligar restaurou a visão.
   - Roda do mouse sobre o token selecionado girou o token (0° → 10°) sem alterar o zoom; sem token selecionado, a roda voltou a dar zoom (75% → 65%).
   - Com ângulo de 90° configurado pela UI do Mestre e rotação 10°, a área à frente ficou visível e as laterais/atrás escuras; uma célula de Fog pintada dentro do cone permaneceu oculta com a cor do Fog.
-- Ainda não validado: celular físico, toque/pinça, rede móvel externa, áudio real entre dois aparelhos e diálogos nativos do Electron.
+- Ainda não validado: celular físico, toque/pinça, rede móvel externa e diálogos nativos do Electron.
 
 ## Rodada de revisão técnica — 2026-12-10
 
@@ -214,8 +214,8 @@
 - `node --check`: 30 arquivos JavaScript do projeto (sem `node_modules`) verificados, nenhuma falha.
 - Smoke test do servidor real: `/`, `/api/status`, `/vision.js`, `/board-camera.js`, `/invite-url.js`, `/renderer.js` e `/style.css` responderam 200.
 - Navegador Chromium integrado (desktop, não celular): entrada de jogador em sala real sem erros de console. Amostragem de pixels do Canvas confirmou Fog revelado/oculto, Neblina com FOV de 90°, rotação do cone (0° e 180°), alcance máximo e interseção Fog+Neblina.
-- Novos testes automatizados: FOV (ângulo, rotação, alcance, 360°, valores inválidos), concordância entre a grade de visão e a consulta célula a célula, linha de pintura do Fog, lote atômico de Fog, campos de lanterna (permissão, sincronização, limites), ACM v3 e carregamento v2→v3, TURN opcional e código `SESSION_INVALID`.
-- Ainda não validado nesta rodada: celular físico, rede móvel externa, áudio real entre dois aparelhos, pintura de Fog por toque na janela Electron e diálogos nativos ACM. Procedimento em `docs/MANUAL_TEST_GUIDE.md`.
+- Novos testes automatizados: FOV (ângulo, rotação, alcance, 360°, valores inválidos), concordância entre a grade de visão e a consulta célula a célula, linha de pintura do Fog, lote atômico de Fog, campos de lanterna (permissão, sincronização, limites), ACM v3 e carregamento v2→v3 e código `SESSION_INVALID`.
+- Ainda não validado nesta rodada: celular físico, rede móvel externa, pintura de Fog por toque na janela Electron e diálogos nativos ACM. Procedimento em `docs/MANUAL_TEST_GUIDE.md`.
 
 ## Automatizados
 
@@ -227,7 +227,7 @@ Os testes de entrada e reconexão cobrem estado único no ACK, criação sem sna
 
 Os testes de sincronização cobrem snapshots completos e incrementais (imagens de inventário omitidas com `hasImage`, chat e Fog ausentes quando inalterados), orçamento de 32 MiB com substituição/remoção, deltas de movimento com revisão monotônica, empurrão, paredes, permissões, recuperação por `sala:sincronizar`, agrupamento de desfazer e convergência de 1.000 movimentos entre três clientes. O teste de tráfego compara um delta de movimento com um snapshot que contém seis imagens de inventário de 400 KB.
 
-Execute `pnpm test` (ou `npm test`) dentro de `VTT-Dinamico/`. A suíte usa `node:test` e clientes Socket.IO reais contra um servidor em porta efêmera. Ela cobre criação e entrada em salas, senha, autenticação, papéis, tokens, movimento livre e snap, sincronização de fundo/imagem, chat, XSS como texto, parser de dados, limites, reconexão, recusa temporária por sessão ativa, recuperação idempotente de entrada após ACK perdido, roteamento/limpeza da sinalização de voz, montagem de convites com parâmetros preservados e inicialização do Quick Tunnel apontando para a porta efetiva. O teste de túnel usa um processo simulado; ele não substitui o teste real externo. O módulo puro da câmera testa transformações, zoom ancorado, limites e grade visível.
+Execute `pnpm test` (ou `npm test`) dentro de `VTT-Dinamico/`. A suíte usa `node:test` e clientes Socket.IO reais contra um servidor em porta efêmera. Ela cobre criação e entrada em salas, senha, autenticação, papéis, tokens, movimento livre e snap, sincronização de fundo/imagem, chat, XSS como texto, parser de dados, limites, reconexão, recusa temporária por sessão ativa, recuperação idempotente de entrada após ACK perdido, montagem de convites com parâmetros preservados e inicialização do Quick Tunnel apontando para a porta efetiva. O teste de túnel usa um processo simulado; ele não substitui o teste real externo. O módulo puro da câmera testa transformações, zoom ancorado, limites e grade visível.
 
 Os testes ACM exercitam também as fronteiras atuais: round-trip das imagens de 20 MiB em cada categoria, imagem acima do limite, ZIP compacto próximo e acima de 100 MiB, conteúdo declarado próximo e acima de 256 MiB, 503/504 entradas, imagem de 20 MiB enviada por Socket.IO e migração v11. A validação de 20 MiB pelo Socket.IO usa cliente/servidor locais reais; ela não substitui teste manual dos diálogos nativos do Electron ou de uma rede externa.
 
@@ -246,7 +246,6 @@ Os testes de câmera/grid cobrem mapas quadrados, horizontais e verticais, propo
 - No navegador in-app, o Quick Tunnel HTTPS real abriu a página, carregou `/api/status`, conectou Socket.IO, permitiu entrada de jogador e copiou o convite público com o ID correto.
 - Uma tentativa separada de `fetch` Node para uma URL Quick Tunnel retornou `ENOTFOUND`; o navegador in-app resolveu e acessou outra URL Quick Tunnel real no mesmo ambiente, então o teste de rede pública foi confirmado pelo navegador e a diferença do resolver Node permanece registrada.
 - Sem Cloudflared no PATH, o fallback real LocalTunnel iniciou e o servidor local continuou respondendo; o navegador recebeu a URL HTTPS `.loca.lt`, mas a página intermediária exigiu confirmação explícita do IP público do host, então não foi atravessada.
-- A UI desabilitou voz no endereço HTTP da LAN e explicou como usar o endereço HTTPS público. No endereço HTTPS, o botão de voz ficou disponível; o pedido de microfone foi iniciado, mas permaneceu aguardando decisão do navegador.
 - O Quick Tunnel foi encerrado após a verificação; o teste automatizado cobre que parar o túnel mantém `/api/status` local respondendo.
 
 ## Verificações manuais pendentes
@@ -254,12 +253,10 @@ Os testes de câmera/grid cobrem mapas quadrados, horizontais e verticais, propo
 1. Arrastar com mouse vazio, meio do mouse e Espaço; testar roda do mouse combinada com pan e movimento de token.
 2. Testar toque com um dedo e pinça com dois dedos em celular real, incluindo alternância entre token e câmera.
 3. Testar fundo e imagem de token no Electron e conferir renderização para clientes já conectados e um cliente novo.
-4. Aprovar o microfone em dois clientes, confirmar áudio WebRTC bidirecional, entrar/sair, silenciar/reativar, observar indicação de fala e reconectar. A sinalização automatizada não comprova áudio real.
-5. Testar áudio pelo túnel HTTPS e por Wi-Fi. HTTP via IP local pode ser bloqueado pelos requisitos de contexto seguro do navegador; STUN sem TURN pode falhar em certos NATs.
-6. Ativar o link público no painel do Mestre e entrar pelo celular em rede móvel; conferir também a senha da sala.
-7. Desconectar e reconectar um jogador e tentar abrir a mesma sessão simultaneamente em outra aba.
-8. Tentar mover ou editar token alheio e definir o fundo como jogador; enviar imagens e dados fora dos limites.
-9. Fechar o túnel e confirmar que o link local continua funcionando.
+4. Ativar o link público no painel do Mestre e entrar pelo celular em rede móvel; conferir também a senha da sala.
+5. Desconectar e reconectar um jogador e tentar abrir a mesma sessão simultaneamente em outra aba.
+6. Tentar mover ou editar token alheio e definir o fundo como jogador; enviar imagens e dados fora dos limites.
+7. Fechar o túnel e confirmar que o link local continua funcionando.
 
 ### Rodada de estabilidade mobile — 2026-10-22
 
@@ -268,7 +265,7 @@ Os testes de câmera/grid cobrem mapas quadrados, horizontais e verticais, propo
 - Não foi possível testar nesta rodada em dispositivo físico. O navegador in-app bloqueou a navegação para a URL localhost do servidor de teste; não há Chrome/Firefox mobile nem aparelho conectado disponível nesta sessão. A simulação Node não substitui validação em celular.
 - Permanecem pendentes: PC + celular na mesma Wi-Fi; Cloudflared HTTPS por 4G/5G; Chrome e Firefox em celular; refresh; troca Wi-Fi/4G; bloqueio/desbloqueio de tela; saída/entrada; recuperação com sessão real em conexão persistente.
 
-Os testes automatizados não acessam dispositivos de microfone nem estabelecem áudio WebRTC real. O teste externo usou `cloudflared` oficial temporário (sem adicionar dependência ao projeto) e foi encerrado depois da validação. O pedido de microfone no navegador ficou pendente sem concessão de permissão; portanto, a chamada WebRTC com áudio entre dois clientes ainda não foi validada. Electron foi iniciado, mas a interação manual com o botão de cópia na janela nativa não pôde ser executada pelo controle de UI disponível nesta sessão. O browser test do fallback LocalTunnel parou na tela que pede confirmação do IP público; a entrada de jogador e o Socket.IO por esse provedor não foram validados. Esses cenários dependem de permissão do microfone, interação do usuário com o aviso externo, acesso à janela Electron, rede e firewall.
+O teste externo do túnel usou `cloudflared` oficial temporário (sem adicionar dependência ao projeto) e foi encerrado depois da validação. Electron foi iniciado, mas a interação manual com o botão de cópia na janela nativa não pôde ser executada pelo controle de UI disponível nesta sessão. O browser test do fallback LocalTunnel parou na tela que pede confirmação do IP público; a entrada de jogador e o Socket.IO por esse provedor não foram validados. Esses cenários dependem de interação do usuário com o aviso externo, acesso à janela Electron, rede e firewall.
 
 ### Visão, tokens e expulsão — 2026-10-23
 
@@ -284,3 +281,12 @@ Na rodada ACM e dados (2026-10-22), `pnpm test` executou 40 testes: 30 da suíte
 - Automatizado: `pnpm test` — 40/40 passaram; 10 novos testes de ACM e dados.
 - Automatizado: `node --check` em servidor, módulo ACM, Electron, preload, renderer e os dois arquivos novos de teste.
 - Manual: não realizado nesta rodada. Diálogos nativos de salvar/abrir no Electron, interação visual com os três métodos e carregamento offline pela janela ainda precisam de conferência manual. Servidor/socket e round-trip foram exercitados por testes automatizados com sockets locais reais.
+
+## GIFs animados nos tokens - 2026-12-14
+
+- Automatizado: assinatura GIF87a/GIF89a aceita e PNG/JPEG/WebP preservados; timeline de quadros com loop e orcamento de memoria; asset servido como image/gif com bytes originais; imageAnimated no snapshot, na re-sincronizacao e apos movimentacao; round-trip ACM v13 de GIF em token, personagem e handout.
+- Navegador real: sala multiplayer com token GIF; amostragem do Canvas alternou os quadros (510 -> 83 -> 510 pixels vermelhos a cada ~100 ms), confirmando decodificacao por ImageDecoder, transparencia e loop centralizado.
+## Multiplos mapas - 2026-12-14
+
+- Automatizado (tests/maps.test.js): criacao, renomeacao, reordenacao, ativacao e permissoes; independencia de fundo, grade, tokens, paredes, Fog, Neblina e iluminacao entre mapas; troca repetida durante a sessao; sincronizacao multiplayer com activeMapId no snapshot e mapId nos deltas; re-sincronizacao; exclusao segura (ultimo mapa protegido, troca do ativo, limpeza de assets exclusivos e preservacao de assets compartilhados); round-trip ACM v14 com varios mapas e restauracao do mapa ativo; migracao de ACM v13 de mapa unico; exportacao/importacao de mapa individual sem trocar o apresentado; token de personagem movido entre mapas sem duplicar/orfanar; expulsao de participante limpando tokens em todos os mapas.
+- Navegador real: jogador entrou em sala com dois mapas, viu a lista com o mapa ativo destacado, sem controles administrativos; a troca de mapa pelo Mestre atualizou o mapa ativo e os tokens em tempo real, sem erros de console. Camera e zoom por mapa foram confirmados alternando entre ambientes (restauracao exata dos valores salvos).

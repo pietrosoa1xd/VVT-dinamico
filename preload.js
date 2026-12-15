@@ -12,10 +12,11 @@ contextBridge.exposeInMainWorld('vttDesktop', Object.freeze({
     return () => ipcRenderer.removeListener('vtt:conexao', handler);
   },
   requestRoomCreation: (socketId) => ipcRenderer.invoke('vtt:create-room-ticket', socketId),
-  requestVoicePermission: () => ipcRenderer.invoke('vtt:voice-permission'),
   copyText: (text) => ipcRenderer.invoke('vtt:copy-text', text),
   setTunnelEnabled: (enabled) => ipcRenderer.invoke('vtt:tunnel', enabled === true),
   shareWhatsApp: (message) => ipcRenderer.invoke('vtt:share-whatsapp', message),
   saveAcm: (socketId) => ipcRenderer.invoke('vtt:save-acm', socketId),
   loadAcm: (socketId) => ipcRenderer.invoke('vtt:load-acm', socketId),
+  exportMapAcm: (socketId, mapId) => ipcRenderer.invoke('vtt:export-map-acm', socketId, mapId),
+  importMapAcm: (socketId) => ipcRenderer.invoke('vtt:import-map-acm', socketId),
 }));

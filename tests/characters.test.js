@@ -187,12 +187,16 @@ test('handouts: biblioteca privada, instância no mapa, cópia no inventário e 
   assert.equal(stored.type, 'document');
   assert.equal(stored.handoutId, handout.handoutId);
   assert.equal(stored.image, PNG);
-  assert.equal(roomState.handoutInstances.size, 1, 'guardar não remove a instância do mapa');
-
-  assert.equal((await emit(master, 'handout:instancia:remover', { instanceId: instance.instanceId })).ok, true);
-  assert.equal(roomState.handoutInstances.size, 0);
+  assert.equal(roomState.handoutInstances.size, 0, 'guardar remove a apresentação da mesa');
+  assert.ok(instance.instanceId);
   assert.equal(roomState.characters.get(character.characterId).inventory.some((item) => item.handoutId === handout.handoutId), true,
-    'cópia do jogador sobrevive à remoção do mapa');
+    'conteúdo preservado no inventário');
+
+  // Withdrawing from the table is not deletion: the library entry survives.
+  const replacement = await emit(master, 'handout:instancia:criar', { handoutId: handout.handoutId, x: 40, y: 40, width: 4, height: 4 });
+  assert.equal((await emit(master, 'handout:instancia:remover', { instanceId: replacement.instanceId })).ok, true);
+  assert.equal(roomState.handouts.has(handout.handoutId), true, 'retirar da mesa preserva a biblioteca');
+  assert.equal(roomState.handoutInstances.size, 0);
 
   assert.equal((await emit(ana, 'handout:apresentar', { handoutId: handout.handoutId, present: true })).ok, true);
   assert.equal(roomState.presentedHandout.id, handout.handoutId);
@@ -242,9 +246,10 @@ test('limite de imagens usa referências reais: inventário vazio não consome e
   assert.ok(withImage > 0);
   await emit(ana, 'personagem:atualizar', { characterId: character.characterId, inventory: [{ name: 'Corda', quantity: 1 }] });
   assert.equal(roomState.characterImageBytes, 0, 'remover o item libera a imagem');
-  await emit(ana, 'handout:guardar', { handoutId: handout.handoutId, characterId: character.characterId });
+  // The map presentation was consumed; the Master can still copy from the library.
+  await emit(master, 'handout:guardar', { handoutId: handout.handoutId, characterId: character.characterId });
   const single = roomState.characterImageBytes;
-  await emit(ana, 'handout:guardar', { handoutId: handout.handoutId, characterId: character.characterId });
+  await emit(master, 'handout:guardar', { handoutId: handout.handoutId, characterId: character.characterId });
   assert.equal(roomState.characterImageBytes, single, 'imagem compartilhada conta uma vez');
   master.close();
   ana.close();

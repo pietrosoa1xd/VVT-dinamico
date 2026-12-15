@@ -12,7 +12,8 @@ const stateMerge = window.VttStateMerge;
 const revTools = window.VttRevSequence;
 const joinPolicy = window.VttJoinPolicy;
 const connectionStatus = window.VttConnectionStatus;
-const voiceActivityTools = window.VttVoiceActivity;
+const animationScheduler = window.VttAnimationScheduler;
+const gifAnimation = window.VttGifAnimation;
 const inviteUrlTools = window.VttInviteUrl;
 const visionTools = window.VttVision;
 const wallTools = window.VttWalls;
@@ -36,6 +37,8 @@ let roomState = null;
 let selectedTokenId = null;
 let camera = { x: 0, y: 0, zoom: 1 };
 let cameraCentered = false;
+// Camera and zoom are personal view state, remembered per map.
+const cameraByMap = new Map();
 let interaction = null;
 let dragPosition = null;
 let lastMoveSentAt = 0;
@@ -88,13 +91,6 @@ let fogQueue = [];
 let fogFlushTimer = null;
 let dicePanelStateKey = '';
 let editingDiceButtonId = null;
-let voiceDesired = false;
-let voiceJoined = false;
-let localAudioStream = null;
-let voiceMeter = null;
-let voiceMeterFrame = null;
-const voicePeers = new Map();
-const pendingIceCandidates = new Map();
 
 function showDicePopup({ label, groups, total }) {
   const container = byId('dice-popups');
@@ -286,7 +282,6 @@ function updateConnection(info) {
     tunnelButton.textContent = isOnline ? 'Desativar link público' : tunnel.status === 'starting' ? 'Iniciando túnel…' : 'Ativar link público';
   }
   renderShareButtons();
-  if (roomState) renderVoiceStatus();
 }
 
 async function refreshConnection() {
@@ -326,6 +321,7 @@ function showTable(state) {
     lastRev = null;
     bufferedDeltas.clear();
     syncPending = false;
+    cameraByMap.clear();
   }
   // A late snapshot must never roll a newer delta sequence back.
   if (!revTools.acceptSnapshot(state.rev, lastRev)) return;
@@ -334,6 +330,7 @@ function showTable(state) {
   const previousCharacters = previous?.characterRevision;
   const previousHandouts = previous?.handoutRevision;
   const previousMessages = previous?.messageRevision;
+  const previousMaps = previous?.mapsRevision;
   const previousDiceButtons = JSON.stringify(previous?.diceButtons || []);
   const previousDiceMethod = previous?.diceMethod;
   const oldTokens = new Map((previous?.tokens || []).map((token) => [token.id, token]));
@@ -408,6 +405,7 @@ function showTable(state) {
     if (preview) preview.size = tokenSizeSend.size;
   }
   if (previousRoomId !== state.id) {
+    releaseAllTokenAnimations();
     cameraCentered = false;
     selectedTokenId = null;
     selectedWallId = null;
@@ -421,7 +419,27 @@ function showTable(state) {
     rulerMeasurement = null;
     byId('wall-tool').value = 'none';
   }
-  if (Object.hasOwn(state, 'fundo') && state.fundo !== currentBackground) setBackground(state.fundo);
+  const mapChanged = Boolean(previous?.activeMapId && state.activeMapId && previous.activeMapId !== state.activeMapId);
+  let restoredMapCamera = false;
+  if (mapChanged) {
+    // Camera and zoom belong to the viewer: keep one per map and restore it.
+    cameraByMap.set(previous.activeMapId, { camera, centered: cameraCentered });
+    const saved = cameraByMap.get(state.activeMapId);
+    if (saved) {
+      camera = saved.camera;
+      cameraCentered = saved.centered;
+      restoredMapCamera = true;
+    } else {
+      cameraCentered = false;
+    }
+    releaseAllTokenAnimations();
+    fogQueue = [];
+    pushAnimations.clear();
+    doorAnimations.clear();
+  }
+  if (Object.hasOwn(state, 'fundo') && state.fundo !== currentBackground) {
+    setBackground(state.fundo, { preserveCamera: mapChanged && restoredMapCamera });
+  }
   byId('lobby-screen').hidden = true;
   byId('table-screen').hidden = false;
   if (!cameraCentered) centerCamera();
@@ -456,8 +474,8 @@ function showTable(state) {
   byId('add-token').disabled = false;
   if (previousMembers !== roomState.memberRevision || previousRoomId !== state.id) {
     renderMembers();
-    renderVoiceStatus();
   }
+  if (previousMaps !== roomState.mapsRevision || previousRoomId !== state.id) renderMaps();
   if (previousCharacters !== roomState.characterRevision || previousRoomId !== state.id) renderCharacters();
   if (previousHandouts !== roomState.handoutRevision || previousRoomId !== state.id) renderHandouts();
   if (previousMessages !== roomState.messageRevision || previousRoomId !== state.id) renderChat();
@@ -473,7 +491,6 @@ function showTable(state) {
     syncField('token-rotation', 'value', String(tokenRotation(selected)));
     byId('token-rotation-value').textContent = `${Math.round(tokenRotation(selected))}°`;
   }
-  if (voiceJoined && previousMembers !== roomState.memberRevision) syncVoicePeers();
   queueDraw();
   const visibleTokenCount = roomState.tokens.filter(tokenVisibleToMe).length;
   const tokenCount = `${visibleTokenCount} ${visibleTokenCount === 1 ? 'token visível' : 'tokens visíveis'}`;
@@ -497,11 +514,12 @@ function syncVisionLabels() {
   byId('ambient-level-value').textContent = `${Math.round(Number(byId('ambient-level').value) * 100)}%`;
 }
 
-function setBackground(dataUrl) {
+function setBackground(dataUrl, { preserveCamera = false } = {}) {
   currentBackground = dataUrl;
   if (!dataUrl) {
     backgroundImage = null;
-    centerCamera();
+    if (preserveCamera) clampCameraToViewport();
+    else centerCamera();
     return;
   }
   const image = new Image();
@@ -510,7 +528,10 @@ function setBackground(dataUrl) {
       backgroundImage = image;
       // A new image can change the map rectangle (aspect ratio), so refit the
       // camera instead of keeping a zoom/pan calculated for the old map.
-      centerCamera();
+      // When switching maps the per-map camera was just restored: keep it and
+      // only clamp it to the new limits.
+      if (preserveCamera) clampCameraToViewport();
+      else centerCamera();
     }
   };
   image.onerror = () => notify('O fundo recebido não pôde ser exibido.', true);
@@ -519,13 +540,6 @@ function setBackground(dataUrl) {
 
 function formatTime(value) {
   return new Intl.DateTimeFormat('pt-BR', { hour: '2-digit', minute: '2-digit' }).format(new Date(value));
-}
-
-function applyVoiceIndicator(element, member) {
-  element.className = `member-voice${member.speaking ? ' talking' : ''}`;
-  element.textContent = member.inVoice ? (member.speaking ? '◖' : '♬') : '';
-  element.title = member.inVoice ? (member.speaking ? 'Falando' : 'Conectado à voz') : '';
-  element.setAttribute('aria-label', element.title);
 }
 
 function renderMembers() {
@@ -550,9 +564,7 @@ function renderMembers() {
     status.className = `member-online${member.connected ? '' : ' offline'}`;
     status.title = member.connected ? 'Conectado' : 'Desconectado';
     item.dataset.memberId = member.memberId;
-    const voice = document.createElement('span');
-    applyVoiceIndicator(voice, member);
-    item.append(avatar, name, role, voice, status);
+    item.append(avatar, name, role, status);
     if (isMaster && member.role === 'jogador') {
       const kick = document.createElement('button');
       kick.type = 'button';
@@ -567,6 +579,99 @@ function renderMembers() {
     }
     list.append(item);
   }
+}
+
+let renamingMapId = null;
+
+function renderMaps() {
+  const list = byId('map-list');
+  if (!list) return;
+  const maps = [...(roomState?.maps || [])].sort((left, right) => left.order - right.order);
+  const active = maps.find((map) => map.id === roomState?.activeMapId);
+  byId('map-active-name').textContent = active?.name || 'Mapa';
+  byId('map-admin-actions').hidden = !isMasterView();
+  list.replaceChildren();
+  for (const map of maps) {
+    const item = document.createElement('li');
+    item.className = `map-item${map.id === roomState?.activeMapId ? ' active' : ''}`;
+    item.dataset.mapId = map.id;
+    if (renamingMapId === map.id) {
+      const input = document.createElement('input');
+      input.className = 'map-rename-input';
+      input.value = map.name;
+      input.maxLength = 40;
+      input.setAttribute('aria-label', `Novo nome do mapa ${map.name}`);
+      const finish = (save) => {
+        if (renamingMapId !== map.id) return;
+        renamingMapId = null;
+        const name = input.value.trim();
+        if (save && name && name !== map.name) {
+          emitAck('mapa:renomear', { mapId: map.id, name }).catch((error) => notify(error.message, true));
+        } else {
+          renderMaps();
+        }
+      };
+      input.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') { event.preventDefault(); finish(true); }
+        if (event.key === 'Escape') { event.preventDefault(); finish(false); }
+      });
+      input.addEventListener('blur', () => finish(true));
+      item.append(input);
+      list.append(item);
+      setTimeout(() => { input.focus(); input.select(); }, 0);
+      continue;
+    }
+    const name = document.createElement('span');
+    name.className = 'map-name';
+    name.textContent = map.name;
+    item.append(name);
+    if (map.id === roomState?.activeMapId) {
+      const badge = document.createElement('span');
+      badge.className = 'map-badge';
+      badge.textContent = 'na mesa';
+      item.append(badge);
+    }
+    if (isMasterView()) {
+      const action = (label, title, handler, disabled = false) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'map-action';
+        button.textContent = label;
+        button.title = title;
+        button.disabled = disabled;
+        button.addEventListener('click', () => Promise.resolve(handler()).catch((error) => notify(error.message, true)));
+        item.append(button);
+      };
+      action('Apresentar', 'Mostrar este mapa para todos', () => emitAck('mapa:ativar', { mapId: map.id }), map.id === roomState?.activeMapId);
+      action('↑', 'Mover para cima', () => emitAck('mapa:reordenar', { mapId: map.id, direction: 'up' }));
+      action('↓', 'Mover para baixo', () => emitAck('mapa:reordenar', { mapId: map.id, direction: 'down' }));
+      action('✎', 'Renomear mapa', () => { renamingMapId = map.id; renderMaps(); });
+      action('×', 'Excluir mapa', () => emitAck('mapa:excluir', { mapId: map.id }), maps.length <= 1);
+    }
+    list.append(item);
+  }
+}
+
+byId('map-create').addEventListener('click', () => {
+  emitAck('mapa:criar', {}).catch((error) => notify(error.message, true));
+});
+byId('map-export').addEventListener('click', async () => {
+  if (!desktop) return notify('Exportar mapa exige o aplicativo Electron.', true);
+  try {
+    const result = await desktop.exportMapAcm(socket.id, roomState?.activeMapId);
+    if (!result.canceled) notify(`Mapa exportado: ${result.fileName}.`);
+  } catch (error) { notify(error.message, true); }
+});
+byId('map-import').addEventListener('click', async () => {
+  if (!desktop) return notify('Importar mapa exige o aplicativo Electron.', true);
+  try {
+    const result = await desktop.importMapAcm(socket.id);
+    if (!result.canceled) notify(`${result.maps.length} mapa(s) importado(s).`);
+  } catch (error) { notify(error.message, true); }
+});
+if (!desktop) {
+  byId('map-export').hidden = true;
+  byId('map-import').hidden = true;
 }
 
 const CHARACTER_VISIBILITY_LABELS = { public: 'Todos', owner: 'Dono', master: 'Mestre' };
@@ -1049,7 +1154,7 @@ byId('character-token-image').addEventListener('change', (event) => {
   event.target.value = '';
   if (!file || !selectedCharacterId) return;
   if (file.size > MAX_IMAGE_BYTES) return notify('A imagem do personagem deve ter no máximo 20 MiB.', true);
-  if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) return notify('Use uma imagem PNG, JPEG ou WebP.', true);
+  if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(file.type)) return notify('Use uma imagem PNG, JPEG, WebP ou GIF.', true);
   const characterId = selectedCharacterId;
   const reader = new FileReader();
   reader.onerror = () => notify('Não foi possível ler a imagem.', true);
@@ -1291,6 +1396,8 @@ function showHandoutActions(instance, point) {
   const hide = byId('handout-actions-hide');
   hide.hidden = !master;
   hide.textContent = instance.hidden ? 'Mostrar' : 'Ocultar';
+  byId('handout-actions-remove').hidden = !master;
+  byId('handout-actions-delete').hidden = !master;
   const menu = byId('handout-actions');
   menu.dataset.openedAt = String(Date.now());
   menu.hidden = false;
@@ -1357,11 +1464,13 @@ byId('handout-place').addEventListener('click', async () => {
 });
 byId('handout-remove').addEventListener('click', async () => {
   const handout = selectedHandout();
-  if (!handout) return;
+  if (!handout) return notify('Selecione um handout da biblioteca antes de excluir.', true);
   if (!window.confirm(`Excluir o handout ${handout.name}? As instâncias no mapa também serão removidas.`)) return;
   try {
     await emitAck('handout:remover', { handoutId: handout.id });
     selectedHandoutId = null;
+    renderHandouts();
+    notify('Handout excluído da biblioteca.');
   } catch (error) { notify(error.message, true); }
 });
 byId('handout-editor-close').addEventListener('click', () => {
@@ -1399,6 +1508,23 @@ async function toggleHandoutInstance(field) {
 }
 byId('handout-actions-lock').addEventListener('click', () => { void toggleHandoutInstance('locked'); });
 byId('handout-actions-hide').addEventListener('click', () => { void toggleHandoutInstance('hidden'); });
+byId('handout-actions-remove').addEventListener('click', async () => {
+  if (!pendingHandoutInstanceId) return;
+  try {
+    await emitAck('handout:instancia:remover', { instanceId: pendingHandoutInstanceId });
+    byId('handout-actions').hidden = true;
+    notify('Handout retirado do mapa; a biblioteca foi preservada.');
+  } catch (error) { notify(error.message, true); }
+});
+byId('handout-actions-delete').addEventListener('click', async () => {
+  if (!pendingHandoutId) return;
+  if (!window.confirm('Excluir definitivamente este handout e todas as suas instâncias?')) return;
+  try {
+    await emitAck('handout:remover', { handoutId: pendingHandoutId });
+    byId('handout-actions').hidden = true;
+    notify('Handout excluído da biblioteca.');
+  } catch (error) { notify(error.message, true); }
+});
 document.addEventListener('pointerdown', (event) => {
   const menu = byId('handout-actions');
   if (menu.hidden || menu.contains(event.target)) return;
@@ -1813,8 +1939,49 @@ function queueDraw() {
     drawQueued = false;
     drawBoard();
     if (pushAnimations.size || [...doorAnimations.values()].some((animation) => performance.now() - animation.startedAt < (wallTools?.DOOR_DURATION || 260))) queueDraw();
+    tokenAnimation?.sync();
   });
 }
+
+// Chromium animates GIFs inside their HTMLImageElement; the Canvas receives
+// the current frame on drawImage. A single throttled loop redraws the board
+// while at least one animated token is visible, and stops entirely otherwise
+// (hidden tab, no GIF on screen, or token removed), so each token never owns a
+// requestAnimationFrame loop of its own.
+const tokenAnimation = animationScheduler?.createAnimationScheduler({
+  isActive: hasVisibleAnimatedTokens,
+  draw: queueDraw,
+  intervalMs: 80,
+});
+
+function tokenWithinViewport(token) {
+  const { width, height, cell } = boardSize();
+  if (!width || !height) return false;
+  const center = boardCamera.worldToScreen({
+    x: (token.x + .5) * cell,
+    y: (token.y + .5) * cell,
+  }, camera);
+  const margin = cell * (token.size || 1);
+  return center.x + margin >= 0 && center.y + margin >= 0
+    && center.x - margin <= width && center.y - margin <= height;
+}
+
+function hasVisibleAnimatedTokens() {
+  if (!roomState || document.hidden) return false;
+  const manualFrames = typeof window.ImageDecoder === 'function' && Boolean(gifAnimation);
+  return roomState.tokens.some((token) => {
+    if (token.imageAnimated !== true || !tokenVisibleToMe(token) || !tokenWithinViewport(token)) return false;
+    if (manualFrames) return tokenAnimations.get(token.id)?.ready === true;
+    const cached = tokenImages.get(token.id);
+    return Boolean(cached?.image.complete && cached.image.naturalWidth);
+  });
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!tokenAnimation) return;
+  if (document.hidden) tokenAnimation.stop();
+  else tokenAnimation.sync();
+});
 
 function centerCamera() {
   const { width, height, cell } = boardSize();
@@ -1844,7 +2011,7 @@ function zoomBy(factor, point) {
 // Window/viewport changes update the zoom limits without touching the user's
 // pan. If the viewport grew enough that the map would be too small, zoom in
 // around the viewport center.
-function handleBoardResize() {
+function clampCameraToViewport() {
   const { width, height } = boardSize();
   if (!width || !height) return;
   const limits = currentCameraLimits();
@@ -1853,6 +2020,10 @@ function handleBoardResize() {
     camera = boardCamera.zoomAt(camera, { x: width / 2, y: height / 2 }, target / camera.zoom, limits);
   }
   updateZoomLevel();
+}
+
+function handleBoardResize() {
+  clampCameraToViewport();
   drawBoard();
 }
 
@@ -1920,6 +2091,8 @@ function drawBoard() {
     const centerY = (position.y + .5) * cell;
     const radius = cell * .38 * (token.size || 1);
     const image = getTokenImage(token);
+    const animatedFrame = image ? animatedFrameFor(token) : null;
+    const paintedImage = animatedFrame || image;
     const side = cell * (token.size || 1);
     const bodyMode = token.renderMode === 'body' && Boolean(image);
     const bodyBounds = bodyMode ? getImageVisibleBounds(token.image, image) : null;
@@ -1934,7 +2107,7 @@ function drawBoard() {
     context.globalAlpha = token.opacity ?? 1;
     context.fillStyle = token.color;
     if (bodyMode) {
-      context.drawImage(image, bodyBounds.sx, bodyBounds.sy, bodyBounds.sw, bodyBounds.sh,
+      context.drawImage(paintedImage, bodyBounds.sx, bodyBounds.sy, bodyBounds.sw, bodyBounds.sh,
         -bodyRect.width / 2, -bodyRect.height / 2, bodyRect.width, bodyRect.height);
       if (token.borderWidth > 0) {
         context.lineWidth = token.borderWidth / camera.zoom;
@@ -1951,7 +2124,7 @@ function drawBoard() {
         context.arc(0, 0, radius, 0, Math.PI * 2);
         context.clip();
         const scale = Math.max(radius * 2 / image.naturalWidth, radius * 2 / image.naturalHeight);
-        context.drawImage(image, -image.naturalWidth * scale / 2, -image.naturalHeight * scale / 2,
+        context.drawImage(paintedImage, -image.naturalWidth * scale / 2, -image.naturalHeight * scale / 2,
           image.naturalWidth * scale, image.naturalHeight * scale);
         context.restore();
       } else {
@@ -2491,10 +2664,12 @@ function getMasterFogPreview() {
 function getTokenImage(token) {
   if (!token.image) {
     tokenImages.delete(token.id);
+    releaseTokenAnimation(token.id);
     return null;
   }
   let cached = tokenImages.get(token.id);
   if (cached?.src !== token.image) {
+    releaseTokenAnimation(token.id);
     const image = new Image();
     cached = { src: token.image, image };
     tokenImages.set(token.id, cached);
@@ -2502,6 +2677,122 @@ function getTokenImage(token) {
     image.src = token.image;
   }
   return cached.image.complete && cached.image.naturalWidth ? cached.image : null;
+}
+
+// Animated token images. Chromium's ImageDecoder decodes each GIF frame and we
+// draw the frame for the elapsed time, so animation does not depend on the
+// browser advancing an <img> on its own (some Chromium builds do not). The
+// centralized scheduler only runs while a visible token has decoded frames;
+// decoders and bitmaps are released with the token and bounded in memory.
+const MAX_ANIMATED_FRAMES = 160;
+const MAX_ANIMATED_ASSET_BYTES = 16 * 1024 * 1024;
+const MAX_ANIMATED_ASSETS = 8;
+const tokenAnimations = new Map();
+let animatedFrameBytes = 0;
+
+function releaseTokenAnimation(tokenId) {
+  const entry = tokenAnimations.get(tokenId);
+  if (!entry) return;
+  tokenAnimations.delete(tokenId);
+  entry.closed = true;
+  for (const frame of entry.frames) {
+    animatedFrameBytes -= frame.bytes;
+    frame.bitmap.close();
+  }
+  entry.frames = [];
+  entry.decoder?.close?.();
+  entry.decoder = null;
+}
+
+function releaseAllTokenAnimations() {
+  for (const tokenId of [...tokenAnimations.keys()]) releaseTokenAnimation(tokenId);
+}
+
+function pruneTokenAnimations() {
+  const byId = new Map((roomState?.tokens || []).map((token) => [token.id, token]));
+  for (const tokenId of [...tokenAnimations.keys()]) if (!byId.has(tokenId)) releaseTokenAnimation(tokenId);
+  if (tokenAnimations.size <= MAX_ANIMATED_ASSETS) return;
+  // Evict least recently used animations that are off-screen first; visible
+  // tokens keep their frames so a busy scene never thrashes decode/release.
+  const excess = [...tokenAnimations.entries()]
+    .filter(([tokenId]) => !tokenWithinViewport(byId.get(tokenId)))
+    .sort((left, right) => left[1].lastUsed - right[1].lastUsed)
+    .slice(0, tokenAnimations.size - MAX_ANIMATED_ASSETS);
+  for (const [tokenId] of excess) releaseTokenAnimation(tokenId);
+}
+
+async function loadTokenAnimation(entry) {
+  const response = await fetch(entry.src);
+  if (!response.ok) throw new Error('Asset da animação indisponível.');
+  const data = await response.arrayBuffer();
+  if (entry.closed) return;
+  const decoder = new ImageDecoder({ data, type: 'image/gif' });
+  entry.decoder = decoder;
+  await decoder.tracks.ready;
+  await decoder.completed;
+  if (entry.closed) return;
+  const track = decoder.tracks.selectedTrack;
+  const probe = await decoder.decode({ frameIndex: 0 });
+  const width = probe.image.displayWidth;
+  const height = probe.image.displayHeight;
+  probe.image.close();
+  if (!gifAnimation.framesFitBudget({
+    width, height, frameCount: track.frameCount,
+    maxBytes: MAX_ANIMATED_ASSET_BYTES, maxFrames: MAX_ANIMATED_FRAMES,
+  })) {
+    throw new Error('Animação grande demais para decodificar; usando a imagem nativa.');
+  }
+  const durations = [];
+  const bytes = width * height * 4;
+  for (let index = 0; index < track.frameCount; index += 1) {
+    const { image } = await decoder.decode({ frameIndex: index });
+    if (entry.closed) {
+      image.close();
+      return;
+    }
+    const bitmap = await createImageBitmap(image);
+    durations.push((image.duration || 0) / 1000);
+    image.close();
+    entry.frames.push({ bitmap, bytes });
+    animatedFrameBytes += bytes;
+  }
+  entry.timeline = gifAnimation.timelineFromDurations(durations);
+  entry.startedAt = performance.now();
+  entry.ready = true;
+  // The bitmaps are self-contained; free the compressed data and decoder.
+  entry.decoder?.close?.();
+  entry.decoder = null;
+  queueDraw();
+}
+
+function animatedFrameFor(token) {
+  if (token.imageAnimated !== true || typeof window.ImageDecoder !== 'function' || !gifAnimation) return null;
+  // Off-screen or fogged-out tokens must not decode frames in the background.
+  if (!tokenVisibleToMe(token) || !tokenWithinViewport(token)) return null;
+  let entry = tokenAnimations.get(token.id);
+  if (entry && entry.src !== token.image) {
+    releaseTokenAnimation(token.id);
+    entry = null;
+  }
+  if (!entry) {
+    entry = {
+      src: token.image, frames: [], timeline: null, startedAt: 0,
+      decoder: null, closed: false, ready: false, failed: false, lastUsed: performance.now(),
+    };
+    tokenAnimations.set(token.id, entry);
+    loadTokenAnimation(entry).catch(() => {
+      if (entry.closed) return;
+      entry.failed = true;
+      entry.decoder?.close?.();
+      entry.decoder = null;
+      queueDraw();
+    });
+  }
+  entry.lastUsed = performance.now();
+  pruneTokenAnimations();
+  if (!entry.ready) return null;
+  const index = gifAnimation.frameIndexAt(entry.timeline, performance.now() - entry.startedAt);
+  return entry.frames[Math.min(index, entry.frames.length - 1)]?.bitmap || null;
 }
 
 // Trims only fully transparent margins of body art (alpha <= 8), so no visible
@@ -2675,280 +2966,6 @@ function updateTokenControls(token, syncFields = false) {
     byId('token-mass').value = String(token.mass ?? 1);
   }
 }
-
-function renderVoiceStatus() {
-  const button = byId('voice-toggle');
-  const status = byId('voice-status');
-  const voiceCount = roomState?.voiceMembers?.length || 0;
-  const waiting = voiceDesired && !voiceJoined;
-  const unavailable = voiceUnavailableReason();
-  button.disabled = !roomState || waiting || !socket.connected || Boolean(unavailable);
-  button.textContent = voiceJoined ? 'Sair da voz' : waiting ? 'Reconectando…' : 'Entrar na voz';
-  button.setAttribute('aria-pressed', String(voiceJoined));
-  const mic = byId('mic-toggle');
-  const micEnabled = Boolean(localAudioStream?.getAudioTracks().some((track) => track.enabled));
-  mic.disabled = !voiceJoined;
-  mic.textContent = micEnabled ? 'Silenciar' : 'Ativar mic.';
-  mic.setAttribute('aria-pressed', String(micEnabled));
-  status.textContent = voiceJoined
-    ? `${micEnabled ? 'Microfone ligado' : 'Microfone silenciado'} · ${voiceCount} ${voiceCount === 1 ? 'participante' : 'participantes'} na voz`
-    : waiting ? 'Reconectando à voz…' : unavailable || 'Microfone desligado';
-  status.classList.toggle('active', voiceJoined);
-  status.classList.toggle('error', !voiceJoined && !waiting && Boolean(unavailable));
-}
-
-function voiceUnavailableReason() {
-  const loopback = /^(?:localhost|(?:.+\.)?localhost|127(?:\.\d{1,3}){3}|\[::1\])$/iu.test(window.location.hostname);
-  const secureOrigin = window.isSecureContext === true
-    && (window.location.protocol === 'https:' || loopback);
-  if (!secureOrigin) {
-    const publicLink = connectionInfo?.linkPublico;
-    if (publicLink?.startsWith('https://')) {
-      return `A voz exige HTTPS ou localhost seguro. Este endereço HTTP não permite microfone. Abra o link público HTTPS: ${publicLink}`;
-    }
-    if (publicLink) return 'A voz exige HTTPS ou localhost seguro. O túnel atual não está em HTTPS; peça ao Mestre para ativar o Cloudflared.';
-    return 'A voz exige HTTPS ou localhost seguro. Este endereço HTTP não permite microfone. Peça ao Mestre para ativar o Cloudflared e compartilhar o convite HTTPS.';
-  }
-  if (typeof navigator.mediaDevices?.getUserMedia !== 'function') return 'Este navegador não oferece acesso compatível ao microfone.';
-  if (typeof window.RTCPeerConnection !== 'function') return 'Este navegador não oferece suporte a WebRTC.';
-  return '';
-}
-
-function voicePermissionError(error) {
-  if (!window.isSecureContext) return voiceUnavailableReason();
-  if (error?.name === 'NotAllowedError' || error?.name === 'SecurityError') {
-    return 'O microfone foi bloqueado. Permita o acesso ao microfone nas configurações deste site ou do sistema e tente novamente.';
-  }
-  if (error?.name === 'NotFoundError' || error?.name === 'DevicesNotFoundError') return 'Nenhum microfone foi encontrado neste dispositivo.';
-  if (error?.name === 'NotReadableError' || error?.name === 'AbortError') return 'O microfone não pôde ser aberto. Verifique se outro aplicativo está usando o dispositivo.';
-  return error?.message || 'Não foi possível iniciar o microfone.';
-}
-
-function setVoiceError(message) {
-  const status = byId('voice-status');
-  status.textContent = message;
-  status.classList.remove('active');
-  status.classList.add('error');
-}
-
-function sendVoiceSignal(targetMemberId, data) {
-  if (!socket.connected) return;
-  socket.emit('voz:sinal', { targetMemberId, data }, (response) => {
-    if (!response?.ok) console.warn('Sinal de voz não enviado:', response?.error || 'erro de conexão');
-  });
-}
-
-function createVoicePeer(memberId) {
-  const fallbackIce = [{ urls: 'stun:stun.l.google.com:19302' }];
-  const iceServers = Array.isArray(connectionInfo?.iceServers) && connectionInfo.iceServers.length
-    ? connectionInfo.iceServers : fallbackIce;
-  const pc = new RTCPeerConnection({ iceServers });
-  const audio = document.createElement('audio');
-  audio.autoplay = true;
-  audio.playsInline = true;
-  audio.dataset.memberId = memberId;
-  byId('remote-audio').append(audio);
-  const entry = { pc, audio, retryTimer: null };
-  voicePeers.set(memberId, entry);
-  for (const track of localAudioStream?.getAudioTracks() || []) pc.addTrack(track, localAudioStream);
-  pc.onicecandidate = (event) => {
-    if (event.candidate) sendVoiceSignal(memberId, { kind: 'candidate', candidate: event.candidate.toJSON() });
-  };
-  pc.ontrack = (event) => {
-    const [stream] = event.streams;
-    if (stream) audio.srcObject = new MediaStream(stream.getAudioTracks());
-    audio.play().catch(() => notify('Toque na página para habilitar a reprodução de áudio.', true));
-  };
-  pc.onconnectionstatechange = () => {
-    if (pc.connectionState === 'connected' && entry.retryTimer) {
-      clearTimeout(entry.retryTimer);
-      entry.retryTimer = null;
-    }
-    if (pc.connectionState === 'failed') {
-      closeVoicePeer(memberId);
-      if (voiceJoined && roomState?.meuMemberId < memberId) {
-        setTimeout(() => { if (voiceJoined && roomState?.voiceMembers?.includes(memberId)) void sendVoiceOffer(memberId); }, 1000);
-      }
-      notify('A conexão direta de voz caiu. Tentando reconectar…', true);
-    }
-  };
-  return entry;
-}
-
-function closeVoicePeer(memberId) {
-  const entry = voicePeers.get(memberId);
-  if (!entry) return;
-  if (entry.retryTimer) clearTimeout(entry.retryTimer);
-  entry.pc.onicecandidate = null;
-  entry.pc.ontrack = null;
-  entry.pc.close();
-  entry.audio.srcObject = null;
-  entry.audio.remove();
-  voicePeers.delete(memberId);
-  pendingIceCandidates.delete(memberId);
-}
-
-async function sendVoiceOffer(memberId) {
-  if (!voiceJoined || voicePeers.has(memberId)) return;
-  try {
-    const entry = createVoicePeer(memberId);
-    const offer = await entry.pc.createOffer();
-    await entry.pc.setLocalDescription(offer);
-    sendVoiceSignal(memberId, { kind: 'description', description: { type: offer.type, sdp: offer.sdp } });
-    if (entry.retryTimer) clearTimeout(entry.retryTimer);
-    entry.retryTimer = window.setTimeout(() => {
-      entry.retryTimer = null;
-      if (!voiceJoined || !roomState?.voiceMembers?.includes(memberId) || entry.pc.signalingState !== 'have-local-offer') return;
-      closeVoicePeer(memberId);
-      if (roomState.meuMemberId < memberId) void sendVoiceOffer(memberId);
-    }, 8000);
-  } catch (error) {
-    closeVoicePeer(memberId);
-    notify(`Não foi possível iniciar a voz: ${error.message}`, true);
-  }
-}
-
-function syncVoicePeers() {
-  if (!voiceJoined || !roomState) return;
-  const peers = (roomState.voiceMembers || []).filter((memberId) => memberId !== roomState.meuMemberId);
-  const current = new Set(peers);
-  for (const memberId of voicePeers.keys()) if (!current.has(memberId)) closeVoicePeer(memberId);
-  for (const memberId of peers) {
-    if (roomState.meuMemberId < memberId && !voicePeers.has(memberId)) void sendVoiceOffer(memberId);
-  }
-}
-
-async function handleVoiceSignal({ fromMemberId, data }) {
-  if (!voiceDesired || !localAudioStream || !roomState?.voiceMembers?.includes(fromMemberId)) return;
-  let entry = voicePeers.get(fromMemberId);
-  if (!entry) entry = createVoicePeer(fromMemberId);
-  try {
-    if (data.kind === 'candidate') {
-      if (entry.pc.remoteDescription) await entry.pc.addIceCandidate(data.candidate);
-      else {
-        const pending = pendingIceCandidates.get(fromMemberId) || [];
-        if (pending.length < 64) pending.push(data.candidate);
-        pendingIceCandidates.set(fromMemberId, pending);
-      }
-      return;
-    }
-    await entry.pc.setRemoteDescription(data.description);
-    if (data.description.type === 'answer' && entry.retryTimer) {
-      clearTimeout(entry.retryTimer);
-      entry.retryTimer = null;
-    }
-    const pending = pendingIceCandidates.get(fromMemberId) || [];
-    pendingIceCandidates.delete(fromMemberId);
-    for (const candidate of pending) await entry.pc.addIceCandidate(candidate);
-    if (data.description.type === 'offer') {
-      const answer = await entry.pc.createAnswer();
-      await entry.pc.setLocalDescription(answer);
-      sendVoiceSignal(fromMemberId, { kind: 'description', description: { type: answer.type, sdp: answer.sdp } });
-    }
-  } catch (error) {
-    closeVoicePeer(fromMemberId);
-    notify(`A negociação de voz falhou: ${error.message}`, true);
-  }
-}
-
-function startVoiceMeter() {
-  const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-  if (!AudioContextClass || !localAudioStream) return;
-  const context = new AudioContextClass();
-  const source = context.createMediaStreamSource(localAudioStream);
-  const analyser = context.createAnalyser();
-  analyser.fftSize = 256;
-  source.connect(analyser);
-  const samples = new Float32Array(analyser.fftSize);
-  // 150 ms to start speaking, 500 ms of real silence to stop: short spikes
-  // and pauses no longer flip the indicator (and the light voice event).
-  const activity = voiceActivityTools.createVoiceActivity({ startMs: 150, stopMs: 500 });
-  voiceMeter = { context, source, analyser, samples, speaking: false, activity };
-  const sample = () => {
-    if (!voiceMeter || !voiceJoined) return;
-    analyser.getFloatTimeDomainData(samples);
-    const energy = Math.sqrt(samples.reduce((sum, value) => sum + value * value, 0) / samples.length);
-    const micEnabled = localAudioStream?.getAudioTracks().some((track) => track.enabled);
-    const confirmed = activity.update(energy, micEnabled, performance.now());
-    if (confirmed !== null && confirmed !== voiceMeter.speaking) {
-      voiceMeter.speaking = confirmed;
-      socket.emit('voz:falando', { speaking: confirmed }, () => {});
-    }
-    voiceMeterFrame = requestAnimationFrame(sample);
-  };
-  context.resume().catch(() => {});
-  voiceMeterFrame = requestAnimationFrame(sample);
-}
-
-function stopVoiceMedia() {
-  if (voiceMeterFrame !== null) cancelAnimationFrame(voiceMeterFrame);
-  voiceMeterFrame = null;
-  if (voiceMeter) {
-    voiceMeter.activity?.reset();
-    if (voiceMeter.speaking && socket.connected) socket.emit('voz:falando', { speaking: false }, () => {});
-    voiceMeter.source.disconnect();
-    voiceMeter.context.close().catch(() => {});
-    voiceMeter = null;
-  }
-  for (const track of localAudioStream?.getTracks() || []) track.stop();
-  localAudioStream = null;
-  for (const memberId of voicePeers.keys()) closeVoicePeer(memberId);
-  pendingIceCandidates.clear();
-  voiceJoined = false;
-  renderVoiceStatus();
-}
-
-async function joinVoice() {
-  if (!roomState || voiceJoined || !socket.connected) return;
-  const unavailable = voiceUnavailableReason();
-  if (unavailable) {
-    setVoiceError(unavailable);
-    notify(unavailable, true);
-    return;
-  }
-  voiceDesired = true;
-  renderVoiceStatus();
-  try {
-    // ICE servers are needed only when actually joining voice; refresh on
-    // demand instead of polling /api/status continuously.
-    await refreshConnection();
-    if (desktop) await desktop.requestVoicePermission();
-    localAudioStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false });
-    await emitAck('voz:entrar', {});
-    voiceJoined = true;
-    renderVoiceStatus();
-    startVoiceMeter();
-    syncVoicePeers();
-  } catch (error) {
-    voiceDesired = false;
-    stopVoiceMedia();
-    const message = voicePermissionError(error);
-    setVoiceError(message);
-    notify(message, true);
-  }
-}
-
-async function leaveVoice() {
-  voiceDesired = false;
-  try {
-    if (voiceJoined && socket.connected) await emitAck('voz:sair', {});
-  } catch (error) { notify(error.message, true); }
-  stopVoiceMedia();
-}
-
-byId('voice-toggle').addEventListener('click', () => {
-  if (voiceJoined) void leaveVoice();
-  else void joinVoice();
-});
-
-byId('mic-toggle').addEventListener('click', () => {
-  const tracks = localAudioStream?.getAudioTracks() || [];
-  if (!tracks.length) return;
-  const enabled = !tracks.some((track) => track.enabled);
-  for (const track of tracks) track.enabled = enabled;
-  if (!enabled) socket.emit('voz:falando', { speaking: false }, () => {});
-  renderVoiceStatus();
-});
 
 function ownedByMe(token) {
   return roomState?.mestre.memberId === roomState?.meuMemberId || token.ownerId === roomState?.meuMemberId;
@@ -3973,7 +3990,7 @@ byId('token-image-file').addEventListener('change', (event) => {
   event.target.value = '';
   if (!file || !selectedTokenId) return;
   if (file.size > MAX_IMAGE_BYTES) return notify('A imagem do token deve ter no máximo 20 MiB.', true);
-  if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) return notify('Use uma imagem PNG, JPEG ou WebP.', true);
+  if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(file.type)) return notify('Use uma imagem PNG, JPEG, WebP ou GIF.', true);
   const reader = new FileReader();
   reader.onerror = () => notify('Não foi possível ler a imagem do token.', true);
   reader.onload = async () => {
@@ -4182,8 +4199,7 @@ byId('tunnel-toggle').addEventListener('click', async () => {
 
 byId('back-to-lobby').addEventListener('click', () => {
   emitAck('sala:sair', {}).then((result) => {
-    voiceDesired = false;
-    stopVoiceMedia();
+    releaseAllTokenAnimations();
     sessionStorage.removeItem(sessionKey);
     socket.auth.sessionToken = undefined;
     roomState = null;
@@ -4193,6 +4209,28 @@ byId('back-to-lobby').addEventListener('click', () => {
     notify(result.encerrada ? 'Sala encerrada.' : 'Você saiu da sala.');
   }).catch((error) => notify(error.message, true));
 });
+
+async function toggleMobileGameMode() {
+  const enabled = !document.body.classList.contains('mobile-game');
+  document.body.classList.toggle('mobile-game', enabled);
+  byId('mobile-game-toggle').textContent = enabled ? 'Sair do Modo de Jogo' : 'Modo de Jogo';
+  try {
+    if (enabled) {
+      // Both APIs require this user gesture; failures fall back to the CSS.
+      await document.documentElement.requestFullscreen?.();
+      await screen.orientation?.lock?.('landscape');
+    } else {
+      screen.orientation?.unlock?.();
+      if (document.fullscreenElement) await document.exitFullscreen();
+    }
+  } catch {
+    // Fullscreen/orientation lock unavailable: the responsive layout remains.
+  }
+  queueDraw();
+}
+byId('mobile-game-toggle').addEventListener('click', toggleMobileGameMode);
+document.addEventListener('fullscreenchange', () => queueDraw());
+window.addEventListener('orientationchange', () => queueDraw());
 
 byId('theme-toggle').addEventListener('click', () => {
   const next = document.body.dataset.theme === 'dark' ? 'light' : 'dark';
@@ -4278,7 +4316,6 @@ socket.on('connect', () => {
   // The transport can change from polling to WebSocket after connecting.
   socket.io.engine.on('upgrade', updateTransportBadge);
   refreshConnection();
-  if (voiceDesired && roomState) setTimeout(() => { if (voiceDesired && !voiceJoined) void joinVoice(); }, 250);
 });
 socket.on('sessao:substituida', ({ motivo } = {}) => {
   sessionReplaced = true;
@@ -4295,7 +4332,6 @@ socket.on('disconnect', (reason) => {
   fogQueue = [];
   if (fogFlushTimer !== null) clearTimeout(fogFlushTimer);
   fogFlushTimer = null;
-  if (voiceDesired) stopVoiceMedia();
 });
 socket.on('connect_error', (error) => {
   if (error.data?.code === 'SESSION_ALREADY_ACTIVE') {
@@ -4307,8 +4343,6 @@ socket.on('connect_error', (error) => {
     sessionStorage.removeItem(sessionKey);
     sessionStorage.removeItem(pendingJoinKey);
     socket.auth.sessionToken = undefined;
-    voiceDesired = false;
-    stopVoiceMedia();
     roomState = null;
     selectedTokenId = null;
     byId('table-screen').hidden = true;
@@ -4323,6 +4357,8 @@ socket.on('connect_error', (error) => {
 });
 function applyDelta(delta) {
   if (!roomState || !Array.isArray(delta?.moves)) return;
+  // A delta from another environment must never move tokens of this map.
+  if (delta.mapId && delta.mapId !== roomState.activeMapId) return;
   for (const move of delta.moves) {
     const token = roomState.tokens.find((item) => item.id === move.id);
     if (token) Object.assign(token, { x: move.x, y: move.y });
@@ -4362,6 +4398,7 @@ function requestSync() {
 socket.on('tokens:delta', (delta) => {
   if (!roomState || !delta || !Number.isInteger(delta.rev)) return;
   if (delta.roomId && delta.roomId !== roomState.id) return;
+  if (delta.mapId && delta.mapId !== roomState.activeMapId) return;
   if (delta.rev <= lastRev) return;
   if (lastRev === null) {
     // No baseline yet: keep it until the next snapshot arrives.
@@ -4377,24 +4414,13 @@ socket.on('tokens:delta', (delta) => {
   revTools.buffer(bufferedDeltas, delta);
   requestSync();
 });
-socket.on('voz:estado', ({ memberId, speaking } = {}) => {
-  const member = roomState?.members?.find((item) => item.memberId === memberId);
-  if (!member) return;
-  member.speaking = speaking === true;
-  // Update only that member's indicator; no room snapshot.
-  const indicator = byId('member-list').querySelector(`[data-member-id="${memberId}"] .member-voice`);
-  if (indicator) applyVoiceIndicator(indicator, member);
-});
 socket.on('sala:estado', showTable);
 socket.on('token:empurrado', (payload) => {
   if (!payload || !payload.tokenId || !payload.from || !payload.to) return;
   pushAnimations.set(payload.tokenId, { from: payload.from, to: payload.to, startedAt: performance.now() });
   queueDraw();
 });
-socket.on('voz:sinal', (signal) => { void handleVoiceSignal(signal); });
 socket.on('sala:removido', ({ motivo }, acknowledge) => {
-  voiceDesired = false;
-  stopVoiceMedia();
   sessionStorage.removeItem(sessionKey);
   socket.auth.sessionToken = undefined;
   roomState = null;

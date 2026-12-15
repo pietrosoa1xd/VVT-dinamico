@@ -15,7 +15,6 @@ Origem de cada item: **[projeto]** = já documentado/previsto nos arquivos; **[u
 | Validar PC → celular na mesma Wi-Fi (entrar, criar/mover token, trocar fundo, refresh, reconexão) | [usuário] | Automatizado OK; dispositivo físico pendente | O produto é multiplayer; sem validação real não há confiança no fluxo básico |
 | Validar PC → celular em rede externa via convite HTTPS (Cloudflared) | [usuário] | Túnel implementado; rede externa não validada nesta sessão | É a prioridade máxima declarada e não pode ser provada por teste local |
 | Atravessar ou documentar formalmente a confirmação do LocalTunnel | [usuário]/[projeto] | Orientação adicionada; fluxo não atravessado | Fallback inútil se o jogador não consegue abrir a página |
-| Validar áudio real entre dois dispositivos (ou aceitar explicitamente a pendência) | [usuário] | Sinalização testada; áudio não | A voz é central na mesa; autoplay/permissão/NAT só aparecem em aparelho real |
 | Validar toque e pinça em celular físico (mapa, token, pintura de Fog) | [projeto] | Não validado | Pointer Events no desktop não provam gestos móveis |
 | Confirmar que o reinício/queda do servidor recupera a sessão sem prender o jogador | [sugestão] | Correção implementada; teste físico pendente | Evita jogador “zumbi” durante a sessão |
 
@@ -25,7 +24,6 @@ Origem de cada item: **[projeto]** = já documentado/previsto nos arquivos; **[u
 | --- | --- | --- |
 | Health check do link público e aviso de “túnel caiu” | [sugestão] | Hoje o estado vem do processo do provedor, não da URL |
 | QR code do convite para abrir no celular | [sugestão] | Reduz erro de digitação do ID/URL |
-| Documentar/fornecer TURN auto-hospedado (coturn) | [projeto]/[sugestão] | A voz depende de NAT; configuração por variáveis já existe |
 | Reconexão mais rápida após troca Wi-Fi ↔ 4G | [usuário] | Depende do pingTimeout/sessão exclusiva; precisa de teste em rede real |
 | Persistência automática de campanhas/salas | [projeto] | Hoje só `.acm` manual; reinício perde tudo |
 | Validação visual do FOV no celular (ângulo estreito, rotação fracionária) | [sugestão] | A matemática está coberta; falta o aparelho |
@@ -50,14 +48,12 @@ Origem de cada item: **[projeto]** = já documentado/previsto nos arquivos; **[u
 | Item | Origem | Nota |
 | --- | --- | --- |
 | Contas de usuário, banco de dados, autenticação permanente | [projeto] | Projeto é “sem conta e sem banco” |
-| Serviço pago de TURN/relé de mídia | [projeto]/[regra] | Qualquer custo exige autorização explícita |
 | Aplicativo móvel nativo | [sugestão] | O alvo é navegador no celular |
 | Redesign visual geral | [regra] | Só depois desta base |
 | Física, empurrão de tokens, colisão de mapa | [projeto] | Não estava no escopo original |
-| Sala de voz centralizada (SFU) | [sugestão] | Malha até 8 é o desenho atual |
 
 ## Ordem recomendada
 
 1. Rodar `docs/MANUAL_TEST_GUIDE.md` em celular real: LAN, depois rede externa.
-2. Com o online estável, repetir o guia para Fog/Neblina/FOV e áudio.
+2. Com o online estável, repetir o guia para Fog/Neblina/FOV.
 3. Só então iniciar o design geral, mantendo este backlog como referência.

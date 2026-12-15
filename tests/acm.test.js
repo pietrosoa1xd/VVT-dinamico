@@ -6,6 +6,7 @@ const crypto = require('node:crypto');
 const { crc32 } = require('node:zlib');
 const { unzipSync, zipSync, strToU8 } = require('fflate');
 const { createMaster, emit, joinRoom, startTestServer } = require('./helpers');
+const { GIF, gifBytes } = require('./gif-fixture');
 const {
   MAX_ARCHIVE_BYTES, MAX_ARCHIVE_CONTENT_BYTES, MAX_ARCHIVE_ENTRIES, createAcm, inspectZip, parseAcm,
 } = require('../lib/acm');
@@ -135,22 +136,22 @@ test('ACM salva e restaura fundo, imagens, tokens, posições, grade e botões s
   const archive = await server.exportAcm(master.id);
   const files = unzipSync(archive);
   const mesa = JSON.parse(Buffer.from(files['mesa.json']).toString('utf8'));
-  assert.equal(mesa.version, 12);
-  assert.equal(JSON.parse(Buffer.from(files['metadata.json']).toString('utf8')).version, 12);
-  assert.equal(mesa.settings.snapToGrid, false);
-  assert.equal(mesa.settings.doorsInteractive, true);
-  assert.deepEqual(mesa.walls, [
+  assert.equal(mesa.version, 14);
+  assert.equal(JSON.parse(Buffer.from(files['metadata.json']).toString('utf8')).version, 14);
+  assert.equal(mesa.maps[0].settings.snapToGrid, false);
+  assert.equal(mesa.maps[0].settings.doorsInteractive, true);
+  assert.deepEqual(mesa.maps[0].walls, [
     { id: wall.wallId, kind: 'parede', x1: 10, y1: 10, x2: 14, y2: 10, thickness: 0.2, open: false, hinge: 'start', openDirection: 1, openAngle: 90, autoOpen: false },
     { id: door.wallId, kind: 'porta', x1: 14, y1: 10, x2: 16, y2: 10, thickness: 0.1, open: false, hinge: 'end', openDirection: -1, openAngle: 120, autoOpen: true },
   ]);
-  assert.deepEqual(mesa.map.grid, { cellSize: 72, maxCell: 200 });
-  assert.equal(mesa.map.backgroundAsset, 'mapa/fundo.png');
-  assert.deepEqual(mesa.vision, {
+  assert.deepEqual(mesa.maps[0].map.grid, { cellSize: 72, maxCell: 200 });
+  assert.equal(mesa.maps[0].map.backgroundAsset, 'mapa/fundo.png');
+  assert.deepEqual(mesa.maps[0].vision, {
     fogEnabled: true, fogColor: '#102030', fogOpacity: 0.75,
     hiddenMask: paintFogCell(createFogMask(), 8, 9, true), mistEnabled: true, mistOpacity: 0.4,
     ambientMode: 'noite', ambientLevel: 0.15,
   });
-  assert.deepEqual(mesa.tokens[0], {
+  assert.deepEqual(mesa.maps[0].tokens[0], {
     id: created.tokenId, name: 'Feiticeiro', x: 7.25, y: 8.5, color: '#AABBCC', size: 1.5,
     ownerName: 'Jogador', imageAsset: `tokens/${created.tokenId}.png`,
     renderMode: 'body', rotation: 123.45, flipX: true, opacity: 0.6, showName: false,
@@ -161,7 +162,7 @@ test('ACM salva e restaura fundo, imagens, tokens, posições, grade e botões s
   assert.equal(mesa.diceButtons[0].enabled, true);
   assert.equal(files['mapa/fundo.png'].length > 0, true);
   assert.equal(files[`tokens/${created.tokenId}.png`].length > 0, true);
-  for (const secret of ['senha reservada', 'sessionToken', 'passwordHash', 'voiceMembers', 'linkPublico', 'diceMethod', 'ownerId']) {
+  for (const secret of ['senha reservada', 'sessionToken', 'passwordHash', 'linkPublico', 'diceMethod', 'ownerId']) {
     assert.equal(Buffer.from(files['mesa.json']).toString('utf8').includes(secret), false, `ACM excludes ${secret}`);
   }
 
@@ -233,6 +234,35 @@ test('ACM salva e restaura fundo, imagens, tokens, posições, grade e botões s
   late.socket.close();
 });
 
+test('ACM preserva GIF animado de token, personagem e handout byte a byte', async (t) => {
+  const server = await startTestServer(t);
+  const { socket: master, room: createdRoom } = await createMaster(server);
+  const room = server.rooms.get(createdRoom.roomId);
+  const token = await emit(master, 'token:add', { name: 'Slime', x: 3, y: 3, color: '#55aa55' });
+  await emit(master, 'token:atualizar', { tokenId: token.tokenId, image: GIF });
+  const character = await emit(master, 'personagem:criar', { name: 'Mascote', image: GIF, visibility: 'public' });
+  const handout = await emit(master, 'handout:criar', { name: 'Pista animada', image: GIF });
+
+  const archive = await server.exportAcm(master.id);
+  const files = unzipSync(archive);
+  assert.equal(JSON.parse(Buffer.from(files['metadata.json']).toString('utf8')).version, 14);
+  assert.deepEqual(Buffer.from(files[`tokens/${token.tokenId}.gif`]), gifBytes());
+  assert.deepEqual(Buffer.from(files[`personagens/${character.characterId}.gif`]), gifBytes());
+  assert.deepEqual(Buffer.from(files[`handouts/${handout.handoutId}.gif`]), gifBytes());
+
+  room.tokens.clear();
+  room.tokenImageBytes = 0;
+  room.characters.clear();
+  room.characterImageBytes = 0;
+  room.handouts.clear();
+  room.handoutImageBytes = 0;
+  await server.importAcm(master.id, archive);
+  assert.equal(room.tokens.get(token.tokenId).image, GIF, 'GIF do token preservado sem recompressão');
+  assert.equal(room.characters.get(character.characterId).image, GIF, 'GIF do personagem preservado');
+  assert.equal(room.handouts.get(handout.handoutId).image, GIF, 'GIF do handout preservado');
+  master.close();
+});
+
 test('ACM inválido ou corrompido é rejeitado antes de substituir o estado atual', async (t) => {
   const server = await startTestServer(t);
   const { socket: master, room: createdRoom } = await createMaster(server);
@@ -263,7 +293,7 @@ test('ACM v4 com visão inválida é rejeitado sem substituir a sala atual', asy
   const previous = { token: { ...room.tokens.get(token.tokenId) }, fog: { ...room.fog }, mistEnabled: room.mistEnabled, mistOpacity: room.mistOpacity };
   const entries = unzipSync(await server.exportAcm(master.id));
   const mesa = JSON.parse(Buffer.from(entries['mesa.json']).toString('utf8'));
-  mesa.vision.hiddenMask = 'AAAA';
+  mesa.maps[0].vision.hiddenMask = 'AAAA';
   entries['mesa.json'] = strToU8(JSON.stringify(mesa));
   await assert.rejects(server.importAcm(master.id, zipSync(entries)), /máscara|inválida/u);
   assert.deepEqual(room.tokens.get(token.tokenId), previous.token);
@@ -319,9 +349,41 @@ test('ACM v1 continua carregando com visão desligada e defaults seguros para to
     diceButtons: restored.diceButtons, vision: restored.vision,
   }));
   const upgradedMesa = JSON.parse(Buffer.from(upgraded['mesa.json']).toString('utf8'));
-  assert.equal(upgradedMesa.version, 12);
-  assert.equal(upgradedMesa.vision.fogEnabled, false);
-  assert.equal(upgradedMesa.tokens[0].renderMode, 'circle');
+  assert.equal(upgradedMesa.version, 14);
+  assert.equal(upgradedMesa.maps[0].vision.fogEnabled, false);
+  assert.equal(upgradedMesa.maps[0].tokens[0].renderMode, 'circle');
+});
+
+test('ACM v13 de mapa único migra para a estrutura de mapas', () => {
+  const entries = unzipSync(createAcm({
+    background: PNG, tokens: [], snapToGrid: true,
+    vision: { fogEnabled: false, mistEnabled: false, hiddenMask: createFogMask() },
+  }));
+  const mesa14 = JSON.parse(Buffer.from(entries['mesa.json']).toString('utf8'));
+  const active = mesa14.maps[0];
+  // A real v13 archive: the active map fields lived at the top level.
+  const mesa13 = {
+    version: 13,
+    map: active.map,
+    settings: active.settings,
+    vision: active.vision,
+    walls: active.walls,
+    tokens: active.tokens,
+    handoutInstances: active.handoutInstances,
+    characters: mesa14.characters,
+    characterConfig: mesa14.characterConfig,
+    handouts: mesa14.handouts,
+    diceButtons: mesa14.diceButtons,
+  };
+  const metadata = { format: 'ACM', version: 13, exportedAt: new Date().toISOString() };
+  const restored = parseAcm(zipSync({
+    'mesa.json': strToU8(JSON.stringify(mesa13)),
+    'metadata.json': strToU8(JSON.stringify(metadata)),
+    'mapa/fundo.png': entries['mapa/fundo.png'],
+  }));
+  assert.equal(restored.maps.length, 1);
+  assert.equal(restored.activeMapId, '0000000000000000');
+  assert.equal(restored.maps[0].background, PNG);
 });
 
 test('importar ACM v1 preserva compatibilidade e exporta a próxima gravação em v4', async (t) => {
@@ -342,7 +404,7 @@ test('importar ACM v1 preserva compatibilidade e exporta a próxima gravação e
   assert.equal(state.mistOpacity, 0.3);
   assert.equal(state.tokens[0].locked, false);
   const upgraded = unzipSync(await server.exportAcm(master.id));
-  assert.equal(JSON.parse(Buffer.from(upgraded['mesa.json']).toString('utf8')).version, 12);
+  assert.equal(JSON.parse(Buffer.from(upgraded['mesa.json']).toString('utf8')).version, 14);
   master.close();
   assert.equal(server.rooms.get(room.roomId).tokens.get('0123456789abcdef').lantern, false);
 });
@@ -353,11 +415,17 @@ test('ACM v4 rejeita máscara e propriedades inválidas e colisões arquivadas',
   const toArchive = (mutate) => {
     const entries = unzipSync(base);
     const mesa = JSON.parse(Buffer.from(entries['mesa.json']).toString('utf8'));
-    mutate(mesa);
+    const active = mesa.maps.find((entry) => entry.id === mesa.activeMapId) || mesa.maps[0];
+    // Convenience view over the active map; the fields are shared references,
+    // so mutations are written back with the same mesa object.
+    mutate({
+      ...mesa, map: active.map, settings: active.settings, vision: active.vision,
+      walls: active.walls, tokens: active.tokens, handoutInstances: active.handoutInstances,
+    });
     entries['mesa.json'] = strToU8(JSON.stringify(mesa));
     return zipSync(entries);
   };
-  assert.throws(() => parseAcm(toArchive((mesa) => { mesa.vision.hiddenMask = 'AAAA'; })), /máscara|inválida/u);
+  assert.throws(() => parseAcm(toArchive((mesa) => { mesa.maps[0].vision.hiddenMask = 'AAAA'; })), /máscara|inválida/u);
   assert.throws(() => parseAcm(toArchive((mesa) => {
     mesa.tokens.push({ id: '0123456789abcdef', name: 'A', x: 1, y: 1, color: '#123456', size: 1, ownerName: 'Jogador', imageAsset: null,
       renderMode: 'circle', rotation: null, flipX: false, opacity: 1, showName: true, borderColor: '#000000', borderWidth: 1, locked: false, collision: false, lantern: false,
@@ -430,8 +498,8 @@ test('ACM v2 a v5 continuam carregando e reexportam em v6', () => {
     const upgraded = JSON.parse(Buffer.from(unzipSync(require('../lib/acm').createAcm({
       background: null, tokens: restored.tokens, snapToGrid: true, diceButtons: [], vision: restored.vision,
     }))['mesa.json']).toString('utf8'));
-    assert.equal(upgraded.version, 12);
-    assert.equal(upgraded.tokens[0].lanternRadius, version >= 3 ? 5 : 3);
+    assert.equal(upgraded.version, 14);
+    assert.equal(upgraded.maps[0].tokens[0].lanternRadius, version >= 3 ? 5 : 3);
   }
 });
 
@@ -590,7 +658,7 @@ test('ACM v11 mantém compatibilidade e migra handout revelado para a mesa', () 
   assert.equal(restored.handoutInstances.length, 1);
   assert.equal(restored.handoutInstances[0].locked, false);
   assert.equal(restored.handoutInstances[0].hidden, false);
-  assert.equal(JSON.parse(Buffer.from(unzipSync(createAcm(restored))['mesa.json']).toString('utf8')).version, 12);
+  assert.equal(JSON.parse(Buffer.from(unzipSync(createAcm(restored))['mesa.json']).toString('utf8')).version, 14);
 });
 
 test('ACM preserva imagens de 20 MiB em todas as categorias e rejeita 20 MiB + 1 byte', () => {

@@ -193,23 +193,7 @@ Pré-requisito: um jogador conectado com um token próprio.
 11. Saia da sala: o personagem deve ficar sem dono e poder ser reatribuído.
 12. Salve um ACM, altere as fichas/handouts e carregue: personagens, campos, inventário, botões, imagem, token, handouts e permissões devem voltar.
 
-## 6. Áudio real (dois dispositivos)
-
-1. Ambos entram pelo endereço HTTPS (ou localhost/Electron). HTTP por IP de LAN não permite microfone em vários navegadores.
-2. Clique **Entrar na voz** e autorize o microfone nos dois.
-3. Fale em um lado e confirme o indicador de fala e o áudio no outro lado.
-4. Teste **Silenciar / Ativar mic.**, sair da voz e voltar.
-5. Recarregue a página: a reconexão deve pedir/reaproveitar o microfone.
-6. Saia e entre na voz de novo; confirme que tracks antigas não ficaram ativas.
-7. Se não houver áudio:
-   - confira permissão do navegador e do sistema;
-   - toque na página (autoplay em celular pode exigir gesto);
-   - registre a rede (Wi-Fi, 4G, corporativa).
-8. Se uma rede restritiva bloquear, é limitação do STUN sem TURN. Opção auto-hospedada:
-   - defina `VTT_TURN_URL`, `VTT_TURN_USERNAME` e `VTT_TURN_CREDENTIAL` antes de iniciar o servidor (ex.: coturn gratuito na sua rede);
-   - reinicie o app e repita.
-
-## 7. Salvar e carregar ACM
+## 6. Salvar e carregar ACM
 
 1. Monte uma mesa com fundo, tokens, Fog/Neblina, pelo menos uma lanterna com FOV diferente do padrão, paredes e portas.
 2. **Salvar Mesa** → escolha o arquivo.
@@ -218,7 +202,7 @@ Pré-requisito: um jogador conectado com um token próprio.
 5. Confirme fundo, tokens, posições, Fog, Neblina, raio/ângulo da lanterna, iluminação ambiente, paredes, portas (estado) e botões de dados.
 6. Carregue um ACM antigo v1–v11, se tiver: deve abrir com defaults seguros (v2/v3 convertem a máscara antiga; lanterna em raio 3 / ângulo 360; ambiente em Dia; sem paredes; sem personagens).
 
-## 8. Checklist final
+## 7. Checklist final
 
 - [ ] LAN PC → celular
 - [ ] Rede externa HTTPS
@@ -241,7 +225,6 @@ Pré-requisito: um jogador conectado com um token próprio.
 - [ ] Ficha privada não aparece para outro jogador
 - [ ] Mestre atribui personagem e configura permissões
 - [ ] Personagens persistem no ACM
-- [ ] Áudio bidirecional
 - [ ] Paredes desenhadas, editadas e excluídas
 - [ ] Parede bloqueia token pequeno e grande
 - [ ] Token desliza na parede sem pop-up

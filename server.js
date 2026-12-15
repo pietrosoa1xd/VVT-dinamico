@@ -53,12 +53,14 @@ const {
   rollDice,
   MAX_ROOM_IMAGE_BYTES,
   MAX_TOKEN_IMAGE_BYTES,
+  isAnimatedImageDataUrl,
   uniqueImageBytes,
   validateColor,
   validateCoordinates,
   validateImageDataUrl,
   validateLanternAngle,
   validateLanternRadius,
+  validateMapName,
   validateMessage,
   validateName,
   validatePassword,
@@ -77,8 +79,8 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const MAX_ROOMS = 100;
 const MAX_MEMBERS = 32;
 const MAX_TOKENS = 100;
+const MAX_MAPS = 20;
 const MAX_MESSAGES = 100;
-const MAX_VOICE_MEMBERS = 8;
 const MAX_SOCKET_PAYLOAD = 32 * 1024 * 1024;
 const MAX_DICE_BUTTONS = 30;
 
@@ -156,31 +158,6 @@ function sessionAlreadyActiveError() {
   return error;
 }
 
-function validateVoiceSignal(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Sinal de voz inválido.');
-  if (value.kind === 'description') {
-    const description = value.description;
-    if (!description || !['offer', 'answer'].includes(description.type) || typeof description.sdp !== 'string' || description.sdp.length > 128 * 1024) {
-      throw new Error('Descrição WebRTC inválida.');
-    }
-    return { kind: 'description', description: { type: description.type, sdp: description.sdp } };
-  }
-  if (value.kind === 'candidate') {
-    const candidate = value.candidate;
-    if (!candidate || typeof candidate !== 'object' || typeof candidate.candidate !== 'string' || candidate.candidate.length > 4096) {
-      throw new Error('Candidato ICE inválido.');
-    }
-    const sdpMid = candidate.sdpMid === null || candidate.sdpMid === undefined ? null : candidate.sdpMid;
-    const sdpMLineIndex = candidate.sdpMLineIndex === null || candidate.sdpMLineIndex === undefined ? null : candidate.sdpMLineIndex;
-    if ((sdpMid !== null && (typeof sdpMid !== 'string' || sdpMid.length > 128))
-      || (sdpMLineIndex !== null && (!Number.isInteger(sdpMLineIndex) || sdpMLineIndex < 0 || sdpMLineIndex > 16))) {
-      throw new Error('Candidato ICE inválido.');
-    }
-    return { kind: 'candidate', candidate: { candidate: candidate.candidate, sdpMid, sdpMLineIndex } };
-  }
-  throw new Error('Sinal WebRTC inválido.');
-}
-
 async function createVttServer({
   port = 3000, host = '0.0.0.0', tunnelTimeoutMs, onConnectionInfo, cloudflaredSpawn,
   disconnectGraceMs = 9000, logger = null,
@@ -236,7 +213,7 @@ httpServer.headersTimeout = 66_000;
     response.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'");
     response.setHeader('X-Content-Type-Options', 'nosniff');
     response.setHeader('Referrer-Policy', 'no-referrer');
-    response.setHeader('Permissions-Policy', 'camera=(), microphone=(self), geolocation=()');
+    response.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     next();
   });
   app.use(createCompressionMiddleware());
@@ -275,7 +252,7 @@ httpServer.headersTimeout = 66_000;
   for (const file of [
     'board-camera.js', 'map-controls.js', 'ruler.js', 'state-merge.js', 'rev-sequence.js',
     'join-policy.js', 'connection-status.js', 'invite-url.js', 'vision.js', 'walls.js',
-    'movement.js', 'editor-shortcuts.js', 'token-render.js', 'voice-activity.js',
+    'movement.js', 'editor-shortcuts.js', 'token-render.js', 'animation-scheduler.js', 'gif-animation.js',
   ]) app.get(`/${file}`, serveLib(file));
   app.use(express.static(PUBLIC_DIR, {
     dotfiles: 'deny',
@@ -303,19 +280,6 @@ httpServer.headersTimeout = 66_000;
     },
   });
 
-  function iceServers() {
-    const servers = [{ urls: 'stun:stun.l.google.com:19302' }];
-    const turnUrl = typeof process.env.VTT_TURN_URL === 'string' ? process.env.VTT_TURN_URL.trim() : '';
-    if (/^turns?:[^\s]+$/u.test(turnUrl)) {
-      servers.push({
-        urls: turnUrl,
-        username: process.env.VTT_TURN_USERNAME || '',
-        credential: process.env.VTT_TURN_CREDENTIAL || '',
-      });
-    }
-    return servers;
-  }
-
   function connectionInfo() {
     const ipLocal = localIp || getLocalIp();
     const tunnelState = tunnel.getState();
@@ -334,7 +298,6 @@ httpServer.headersTimeout = 66_000;
         urlChangedAt: tunnelState.urlChangedAt,
         restartAttempts: tunnelState.restartAttempts,
       },
-      iceServers: iceServers(),
       metricas: metrics.summary(),
       logs: logger?.state() ?? null,
     };
@@ -363,7 +326,6 @@ httpServer.headersTimeout = 66_000;
       mestre: { memberId: room.masterMemberId, name: room.members.get(room.masterMemberId)?.name || room.masterName },
       members: [...room.members.values()].map(({ memberId: id, name, role, connected }) => ({
         memberId: id, name, role, connected,
-        inVoice: room.voiceMembers.has(id), speaking: room.voiceMembers.get(id)?.speaking || false,
       })),
       characters: [...room.characters.values()]
         .filter((character) => characterVisibleTo(character, memberId, room.members.get(memberId)?.role))
@@ -432,6 +394,9 @@ httpServer.headersTimeout = 66_000;
         id, name, x, y, color, ownerId, ownerName, size,
         renderMode, rotation, flipX, opacity, showName, borderColor, borderWidth, locked, collision, lantern,
         lanternRadius, lanternAngle, mass,
+        // The URL hides the MIME type; tell the client whether the original
+        // asset is an animated GIF so only those tokens drive the redraw loop.
+        imageAnimated: isAnimatedImageDataUrl(image),
         ...(includeTokenImages ? { image: imageUrl(image) } : {}),
       })),
       snapToGrid: room.snapToGrid,
@@ -446,7 +411,9 @@ httpServer.headersTimeout = 66_000;
       ...(includeWalls ? { walls: room.walls.map((wall) => ({ ...wall })) } : {}),
       diceButtons: room.diceButtons.map((button) => ({ ...button })),
       diceMethod: room.members.get(memberId)?.diceMethod || 'escrita',
-      voiceMembers: [...room.voiceMembers.keys()],
+      maps: sortedMaps(room).map(mapSummary),
+      activeMapId: room.activeMapId,
+      mapsRevision: room.mapsRevision,
       ...(includeMessages ? { mensagens: room.messages } : {}),
       meuMemberId: memberId,
       memberRevision: room.memberRevision,
@@ -505,6 +472,82 @@ httpServer.headersTimeout = 66_000;
 
   function requireMaster(session) {
     if (session.role !== 'mestre') throw new Error('Apenas o Mestre pode realizar esta ação.');
+  }
+
+  // --- Map working set ---------------------------------------------------
+  // A room materializes the active map in its historical fields (tokens,
+  // walls, fog, background, grid...), so every existing handler keeps working
+  // unchanged. room.maps stores the full independent state of every map; a
+  // switch captures the live fields and applies the target map's state.
+  const MAP_FIELDS = Object.freeze([
+    'background', 'snapToGrid', 'gridSpacing', 'fog', 'mistEnabled', 'mistOpacity',
+    'ambient', 'walls', 'doorsInteractive', 'tokens', 'editHistory', 'handoutInstances',
+  ]);
+
+  function createMapState() {
+    return {
+      background: null,
+      snapToGrid: true,
+      gridSpacing: CELL_SIZE,
+      fog: { enabled: false, hiddenMask: createFogMask(), color: '#000000', opacity: 1 },
+      mistEnabled: false,
+      mistOpacity: 0.3,
+      ambient: { mode: 'dia', level: AMBIENT_PRESETS.dia },
+      walls: [],
+      doorsInteractive: false,
+      tokens: new Map(),
+      editHistory: { past: [], future: [] },
+      handoutInstances: new Map(),
+    };
+  }
+
+  function captureMapState(room) {
+    const state = {};
+    for (const field of MAP_FIELDS) state[field] = room[field];
+    return state;
+  }
+
+  function applyMapState(room, state) {
+    for (const field of MAP_FIELDS) room[field] = state[field];
+  }
+
+  function sortedMaps(room) {
+    return [...room.maps.values()].sort((left, right) => left.order - right.order);
+  }
+
+  function activeMap(room) {
+    const map = room.maps.get(room.activeMapId);
+    if (!map) throw new Error('Mapa ativo indisponível.');
+    return map;
+  }
+
+  // Stored state of every map, using the live room fields for the active one
+  // so callers always see the latest reassignments.
+  function eachMapState(room) {
+    return sortedMaps(room).map((map) => ({
+      map,
+      state: map.id === room.activeMapId ? room : map.state,
+    }));
+  }
+
+  function nextMapOrder(room) {
+    return sortedMaps(room).reduce((max, map) => Math.max(max, map.order), 0) + 1;
+  }
+
+  function switchMap(room, mapId) {
+    if (mapId === room.activeMapId) return false;
+    const target = room.maps.get(mapId);
+    if (!target) throw new Error('Mapa não encontrado.');
+    const current = room.maps.get(room.activeMapId);
+    if (current) current.state = captureMapState(room);
+    room.activeMapId = mapId;
+    applyMapState(room, target.state);
+    room.mapsRevision += 1;
+    return true;
+  }
+
+  function mapSummary(map) {
+    return { id: map.id, name: map.name, order: map.order };
   }
 
   function clearDisconnectTimer(session) {
@@ -573,13 +616,6 @@ httpServer.headersTimeout = 66_000;
     return result;
   }
 
-  function removeVoiceMember(room, memberId) {
-    if (!room.voiceMembers.delete(memberId)) return false;
-    room.memberRevision += 1;
-    broadcastRoom(room);
-    return true;
-  }
-
   function releaseCharacters(room, memberId) {
     let changed = false;
     for (const character of room.characters.values()) {
@@ -603,13 +639,73 @@ httpServer.headersTimeout = 66_000;
     if (changed) room.characterRevision += 1;
   }
 
-  function removeTokenFromRoom(room, token) {
-    if (!token || !room.tokens.has(token.id)) return 0;
+  function removeTokenFromState(room, state, token) {
+    if (!token || !state.tokens.has(token.id)) return 0;
     const bytes = token.image ? Buffer.byteLength(token.image.slice(token.image.indexOf(',') + 1), 'base64') : 0;
-    room.tokens.delete(token.id);
+    state.tokens.delete(token.id);
     room.tokenImageBytes -= bytes;
     unlinkCharacterToken(room, token.id);
     return bytes;
+  }
+
+  // Characters are campaign-wide: their linked token may live in any map.
+  function tokenAcrossMaps(room, tokenId) {
+    for (const { state } of eachMapState(room)) {
+      const token = state.tokens.get(tokenId);
+      if (token) return { token, state };
+    }
+    return null;
+  }
+
+  // A participant owns tokens across every map, not only the active one.
+  function removeMemberTokens(room, memberId) {
+    for (const { state } of eachMapState(room)) {
+      for (const [tokenId, token] of [...state.tokens]) {
+        if (token.ownerId !== memberId) continue;
+        if (token.image) room.tokenImageBytes -= Buffer.byteLength(token.image.slice(token.image.indexOf(',') + 1), 'base64');
+        state.tokens.delete(tokenId);
+        unlinkCharacterToken(room, tokenId);
+      }
+    }
+  }
+
+  function placeRestoredTokens(room, tokens, snapToGrid, membersByName) {
+    const mapped = tokens.map((token) => {
+      const owners = membersByName.get(token.ownerName) || [];
+      const owner = owners.length === 1 ? owners[0] : room.members.get(room.masterMemberId);
+      return {
+        ...token,
+        ...cellPoint({ x: token.x, y: token.y }, snapToGrid, token.size),
+        ownerId: owner.memberId,
+        ownerName: owner.name,
+      };
+    });
+    // Legacy ACMs may have stacked tokens from when collision was optional.
+    // Separate them deterministically instead of refusing the archive.
+    const placed = [];
+    for (const token of mapped) {
+      let candidate = { ...token };
+      let attempts = 0;
+      while (placed.some((other) => tokensOverlap(candidate, other)) && attempts < 400) {
+        attempts += 1;
+        const ring = Math.ceil(Math.sqrt(attempts));
+        const angle = attempts * 2.399963229728653;
+        candidate = {
+          ...token,
+          ...cellPoint({ x: token.x + Math.cos(angle) * ring, y: token.y + Math.sin(angle) * ring }, snapToGrid, token.size),
+        };
+      }
+      placed.push(candidate);
+    }
+    return placed;
+  }
+
+  function uniqueMapName(room, name) {
+    const names = new Set(sortedMaps(room).map((map) => map.name));
+    if (!names.has(name)) return name;
+    let index = 2;
+    while (names.has(`${name} (${index})`)) index += 1;
+    return `${name} (${index})`.slice(0, 40);
   }
 
   const bytesOfImage = (value) => (value ? Buffer.byteLength(value.slice(value.indexOf(',') + 1), 'base64') : 0);
@@ -643,7 +739,9 @@ httpServer.headersTimeout = 66_000;
       for (const item of character.inventory) values.push(item.image);
     }
     for (const handout of room.handouts.values()) values.push(handout.image);
-    for (const instance of room.handoutInstances.values()) values.push(instance.image);
+    for (const { state } of eachMapState(room)) {
+      for (const instance of state.handoutInstances.values()) values.push(instance.image);
+    }
     values.push(room.presentedHandout?.image);
     room.imageBytes = uniqueImageBytes(values);
     return room.imageBytes;
@@ -661,14 +759,18 @@ httpServer.headersTimeout = 66_000;
 
   function collectRoomImageValues(room) {
     const values = [];
-    if (room.background) values.push(room.background);
-    for (const token of room.tokens.values()) if (token.image) values.push(token.image);
+    // Every map keeps its assets alive: switching maps or deleting one must
+    // never drop an image still referenced by another environment.
+    for (const { state } of eachMapState(room)) {
+      if (state.background) values.push(state.background);
+      for (const token of state.tokens.values()) if (token.image) values.push(token.image);
+      for (const instance of state.handoutInstances.values()) if (instance.image) values.push(instance.image);
+    }
     for (const character of room.characters.values()) {
       if (character.image) values.push(character.image);
       for (const item of character.inventory) if (item.image) values.push(item.image);
     }
     for (const handout of room.handouts.values()) if (handout.image) values.push(handout.image);
-    for (const instance of room.handoutInstances.values()) if (instance.image) values.push(instance.image);
     if (room.presentedHandout?.image) values.push(room.presentedHandout.image);
     return values;
   }
@@ -1117,6 +1219,7 @@ httpServer.headersTimeout = 66_000;
         const rev = nextRevision(room);
         const delta = {
           roomId: room.id,
+          mapId: room.activeMapId,
           rev,
           moves: changes.map((change) => ({ id: change.id, x: change.after.x, y: change.after.y })),
           hist: { canUndo: room.editHistory.past.length > 0, canRedo: room.editHistory.future.length > 0 },
@@ -1445,6 +1548,98 @@ httpServer.headersTimeout = 66_000;
       return { doorsInteractive: room.doorsInteractive };
     });
 
+    register(socket, 'mapa:criar', async (payload = {}) => {
+      const { room, session } = roomForSocket(socket);
+      requireMaster(session);
+      if (!limiter.allow(`map:create:${session.memberId}`, 10, 60_000)) throw new Error('Muitos mapas criados. Aguarde um pouco.');
+      if (room.maps.size >= MAX_MAPS) throw new Error(`A campanha permite até ${MAX_MAPS} mapas.`);
+      const name = payload.name === undefined ? `Mapa ${room.maps.size + 1}` : validateMapName(payload.name);
+      const map = {
+        id: crypto.randomBytes(8).toString('hex'),
+        name,
+        order: nextMapOrder(room),
+        createdAt: Date.now(),
+        state: createMapState(),
+      };
+      room.maps.set(map.id, map);
+      room.mapsRevision += 1;
+      broadcastRoom(room);
+      return { mapId: map.id, name: map.name };
+    });
+
+    register(socket, 'mapa:renomear', async (payload = {}) => {
+      const { room, session } = roomForSocket(socket);
+      requireMaster(session);
+      if (!limiter.allow(`map:rename:${session.memberId}`, 20, 60_000)) throw new Error('Muitas alterações de mapa. Aguarde um pouco.');
+      const map = room.maps.get(payload.mapId);
+      if (!map) throw new Error('Mapa não encontrado.');
+      map.name = validateMapName(payload.name);
+      room.mapsRevision += 1;
+      broadcastRoom(room);
+      return { mapId: map.id, name: map.name };
+    });
+
+    register(socket, 'mapa:reordenar', async (payload = {}) => {
+      const { room, session } = roomForSocket(socket);
+      requireMaster(session);
+      if (!limiter.allow(`map:order:${session.memberId}`, 30, 60_000)) throw new Error('Muitas alterações de mapa. Aguarde um pouco.');
+      const map = room.maps.get(payload.mapId);
+      if (!map) throw new Error('Mapa não encontrado.');
+      if (payload.direction !== 'up' && payload.direction !== 'down') throw new Error('Direção de ordenação inválida.');
+      const ordered = sortedMaps(room);
+      const other = ordered[ordered.indexOf(map) + (payload.direction === 'up' ? -1 : 1)];
+      if (!other) return { mapId: map.id, order: map.order };
+      [map.order, other.order] = [other.order, map.order];
+      room.mapsRevision += 1;
+      broadcastRoom(room);
+      return { mapId: map.id, order: map.order };
+    });
+
+    register(socket, 'mapa:ativar', async (payload = {}) => {
+      const { room, session } = roomForSocket(socket);
+      requireMaster(session);
+      if (!limiter.allow(`map:activate:${session.memberId}`, 30, 60_000)) throw new Error('Muitas trocas de mapa. Aguarde um pouco.');
+      if (!room.maps.has(payload.mapId)) throw new Error('Mapa não encontrado.');
+      if (switchMap(room, payload.mapId)) {
+        // A switch changes every map-scoped category at once.
+        broadcastRoom(room, {
+          includeBackground: true, includeTokenImages: true, includeWalls: true,
+          includeFog: true, includeHandoutImages: true,
+        });
+      }
+      return { activeMapId: room.activeMapId };
+    });
+
+    register(socket, 'mapa:excluir', async (payload = {}) => {
+      const { room, session } = roomForSocket(socket);
+      requireMaster(session);
+      if (!limiter.allow(`map:delete:${session.memberId}`, 10, 60_000)) throw new Error('Muitas exclusões de mapa. Aguarde um pouco.');
+      const map = room.maps.get(payload.mapId);
+      if (!map) throw new Error('Mapa não encontrado.');
+      if (room.maps.size <= 1) throw new Error('A campanha precisa de pelo menos um mapa.');
+      const wasActive = map.id === room.activeMapId;
+      const state = wasActive ? room : map.state;
+      let removedBytes = 0;
+      for (const token of [...state.tokens.values()]) {
+        if (token.image) removedBytes += bytesOfImage(token.image);
+        unlinkCharacterToken(room, token.id);
+      }
+      if (wasActive) {
+        const next = sortedMaps(room).find((item) => item.id !== map.id);
+        switchMap(room, next.id);
+      }
+      room.maps.delete(map.id);
+      room.tokenImageBytes -= removedBytes;
+      room.mapsRevision += 1;
+      // Drops assets that only this map referenced.
+      syncAssets(room);
+      broadcastRoom(room, {
+        includeBackground: true, includeTokenImages: true, includeWalls: true,
+        includeFog: true, includeHandoutImages: true,
+      });
+      return { mapId: map.id, activeMapId: room.activeMapId };
+    });
+
     register(socket, 'porta:estado', async (payload = {}) => {
       const { room, session } = roomForSocket(socket);
       const wall = wallById(room, payload.id);
@@ -1550,50 +1745,6 @@ httpServer.headersTimeout = 66_000;
       room.messageRevision += 1;
       broadcastRoom(room);
       return { status: report.status };
-    });
-
-    register(socket, 'voz:entrar', async () => {
-      const { room, session } = roomForSocket(socket);
-      if (!limiter.allow(`voice:join:${session.memberId}`, 5, 10_000)) throw new Error('Muitas solicitações de entrada na voz.');
-      if (!room.voiceMembers.has(session.memberId)) {
-        if (room.voiceMembers.size >= MAX_VOICE_MEMBERS) throw new Error('A sala permite até 8 participantes na voz.');
-        room.voiceMembers.set(session.memberId, { speaking: false });
-        room.memberRevision += 1;
-        broadcastRoom(room);
-      }
-      return { voiceMembers: [...room.voiceMembers.keys()] };
-    });
-
-    register(socket, 'voz:sair', async () => {
-      const { room, session } = roomForSocket(socket);
-      removeVoiceMember(room, session.memberId);
-      return { voiceMembers: [...room.voiceMembers.keys()] };
-    });
-
-    register(socket, 'voz:falando', async (payload = {}) => {
-      const { room, session } = roomForSocket(socket);
-      if (!limiter.allow(`voice:speaking:${session.memberId}`, 20, 10_000)) throw new Error('Muitas atualizações de voz.');
-      if (typeof payload.speaking !== 'boolean' || !room.voiceMembers.has(session.memberId)) throw new Error('Estado de voz inválido.');
-      const voiceMember = room.voiceMembers.get(session.memberId);
-      if (voiceMember.speaking !== payload.speaking) {
-        voiceMember.speaking = payload.speaking;
-        // Light event only: a speaking flag must not cost a full room snapshot.
-        io.to(room.id).emit('voz:estado', { memberId: session.memberId, speaking: payload.speaking });
-      }
-    });
-
-    register(socket, 'voz:sinal', async (payload = {}) => {
-      const { room, session } = roomForSocket(socket);
-      if (!limiter.allow(`voice:signal:${session.memberId}`, 120, 10_000)) throw new Error('Muitos sinais WebRTC.');
-      if (!room.voiceMembers.has(session.memberId)) throw new Error('Entre na voz antes de sinalizar.');
-      if (typeof payload.targetMemberId !== 'string' || payload.targetMemberId === session.memberId || !room.voiceMembers.has(payload.targetMemberId)) {
-        throw new Error('Participante de voz inválido.');
-      }
-      const target = room.members.get(payload.targetMemberId);
-      const targetSession = target ? sessions.get(target.sessionToken) : null;
-      const targetSocket = targetSession?.activeSocketId ? io.sockets.sockets.get(targetSession.activeSocketId) : null;
-      if (!targetSocket) throw new Error('O participante de voz desconectou.');
-      targetSocket.emit('voz:sinal', { fromMemberId: session.memberId, data: validateVoiceSignal(payload.data) });
     });
 
     register(socket, 'chat', async (payload = {}) => {
@@ -1777,15 +1928,20 @@ httpServer.headersTimeout = 66_000;
       if (!isMaster && !isOwner) throw new Error('Você só pode gerenciar o token do seu personagem.');
       if (!isMaster && !room.characterConfig.allowOwnerEdit) throw new Error('O Mestre não permitiu que jogadores editem fichas.');
       if (!['place', 'remove', 'sync'].includes(payload.action)) throw new Error('Ação de token inválida.');
-      const linked = character.tokenId ? room.tokens.get(character.tokenId) : null;
+      const linkedEntry = character.tokenId ? tokenAcrossMaps(room, character.tokenId) : null;
+      const linked = linkedEntry?.token || null;
+      const linkedHere = linkedEntry?.state === room;
       const imageBytes = (value) => (value ? Buffer.byteLength(value.slice(value.indexOf(',') + 1), 'base64') : 0);
 
       if (payload.action === 'remove') {
-        if (linked) removeTokenFromRoom(room, linked);
+        if (linkedEntry) removeTokenFromState(room, linkedEntry.state, linked);
         character.tokenId = null;
-      } else if (!linked && payload.action === 'sync') {
-        throw new Error('O personagem não tem token no mapa.');
-      } else if (!linked) {
+      } else if (payload.action === 'sync' && !linkedHere) {
+        throw new Error(linked ? 'O token deste personagem está em outro mapa.' : 'O personagem não tem token no mapa.');
+      } else if (!linkedHere) {
+        // "place" on another map moves the linked token here instead of
+        // creating a second token that would orphan the first.
+        if (linkedEntry) removeTokenFromState(room, linkedEntry.state, linked);
         if (room.tokens.size >= MAX_TOKENS) throw new Error('A sala atingiu o limite de tokens.');
         if (!character.ownerId && !isMaster) throw new Error('Apenas o Mestre pode posicionar o token de um personagem sem dono.');
         const owner = character.ownerId ? room.members.get(character.ownerId) : room.members.get(room.masterMemberId);
@@ -1867,8 +2023,8 @@ httpServer.headersTimeout = 66_000;
       if (!character) throw new Error('Personagem não encontrado.');
       if (session.role !== 'mestre' && character.ownerId !== session.memberId) throw new Error('Você só pode remover seu próprio personagem.');
       if (character.tokenId) {
-        const linked = room.tokens.get(character.tokenId);
-        if (linked) removeTokenFromRoom(room, linked);
+        const linked = tokenAcrossMaps(room, character.tokenId);
+        if (linked) removeTokenFromState(room, linked.state, linked.token);
       }
       if (character.image) room.characterImageBytes -= Buffer.byteLength(character.image.slice(character.image.indexOf(',') + 1), 'base64');
       room.characters.delete(character.id);
@@ -2098,11 +2254,13 @@ httpServer.headersTimeout = 66_000;
         roomImageBytes(room);
         throw error;
       }
-      // Guardar é uma cópia: a instância permanece no mapa, como compartilhar
-      // não consome o item do inventário. Somente o personagem foi alterado.
+      // Guardar transfere a apresentação para o inventário: o conteúdo é
+      // copiado e as instâncias no mapa são removidas atomicamente.
+      for (const instance of instances) room.handoutInstances.delete(instance.id);
+      room.handoutRevision += 1;
       room.characterRevision += 1;
-      broadcastRoom(room, { includeCharacterImages: true });
-      return { characterId: character.id, items: inventory.length };
+      broadcastRoom(room, { includeCharacterImages: true, includeHandoutImages: true });
+      return { characterId: character.id, items: inventory.length, removed: instances.length };
     });
 
     register(socket, 'handout:compartilhar', async (payload = {}) => {
@@ -2149,15 +2307,9 @@ httpServer.headersTimeout = 66_000;
         targetSession.activeSocketId = null;
         sessions.delete(targetSession.sessionToken);
       }
-      room.voiceMembers.delete(target.memberId);
       room.members.delete(target.memberId);
       releaseCharacters(room, target.memberId);
-      for (const [tokenId, token] of room.tokens) {
-        if (token.ownerId !== target.memberId) continue;
-        if (token.image) room.tokenImageBytes -= Buffer.byteLength(token.image.slice(token.image.indexOf(',') + 1), 'base64');
-        room.tokens.delete(tokenId);
-        unlinkCharacterToken(room, tokenId);
-      }
+      removeMemberTokens(room, target.memberId);
       room.memberRevision += 1;
       pushMessage(room, {
         id: crypto.randomUUID(), tipo: 'sistema', texto: `${target.name} foi removido da sala.`, criadoEm: Date.now(),
@@ -2197,21 +2349,14 @@ httpServer.headersTimeout = 66_000;
         room.members.clear();
         room.tokens.clear();
         room.tokenImageBytes = 0;
-        room.voiceMembers.clear();
         rooms.delete(room.id);
         socket.data.sessionToken = null;
         return { encerrada: true };
       }
       sessions.delete(session.sessionToken);
-      removeVoiceMember(room, session.memberId);
       room.members.delete(session.memberId);
       releaseCharacters(room, session.memberId);
-      for (const [tokenId, token] of room.tokens) {
-        if (token.ownerId !== session.memberId) continue;
-        if (token.image) room.tokenImageBytes -= Buffer.byteLength(token.image.slice(token.image.indexOf(',') + 1), 'base64');
-        room.tokens.delete(tokenId);
-        unlinkCharacterToken(room, tokenId);
-      }
+      removeMemberTokens(room, session.memberId);
       room.memberRevision += 1;
       socket.data.sessionToken = null;
       pushMessage(room, { id: crypto.randomUUID(), tipo: 'sistema', texto: `${session.name} saiu da sala.`, criadoEm: Date.now() });
@@ -2244,7 +2389,6 @@ httpServer.headersTimeout = 66_000;
         if (!member) return;
         member.connected = false;
         currentRoom.memberRevision += 1;
-        removeVoiceMember(currentRoom, session.memberId);
         pushMessage(currentRoom, {
           id: crypto.randomUUID(), tipo: 'sistema', texto: `${session.name} desconectou.`, criadoEm: Date.now(),
         });
@@ -2259,6 +2403,13 @@ httpServer.headersTimeout = 66_000;
     const name = validateName(inputName);
     const password = validatePassword(inputPassword);
     const id = crypto.randomBytes(6).toString('hex').toUpperCase();
+    const firstMap = {
+      id: crypto.randomBytes(8).toString('hex'),
+      name: 'Mapa 1',
+      order: 1,
+      createdAt: Date.now(),
+      state: createMapState(),
+    };
     const room = {
       id,
       masterName: name,
@@ -2266,30 +2417,20 @@ httpServer.headersTimeout = 66_000;
       passwordSalt: password ? crypto.randomBytes(16) : null,
       passwordHash: null,
       members: new Map(),
-      tokens: new Map(),
+      maps: new Map([[firstMap.id, firstMap]]),
+      activeMapId: firstMap.id,
+      mapsRevision: 0,
       assets: new Map(),
       assetByData: new Map(),
       assetUrls: new Map(),
       tokenImageBytes: 0,
-      background: null,
-      snapToGrid: true,
-      gridSpacing: CELL_SIZE,
-      fog: { enabled: false, hiddenMask: createFogMask(), color: '#000000', opacity: 1 },
-      mistEnabled: false,
-      mistOpacity: 0.3,
-      ambient: { mode: 'dia', level: AMBIENT_PRESETS.dia },
-      walls: [],
-      doorsInteractive: false,
-      editHistory: { past: [], future: [] },
       diceButtons: [],
-      voiceMembers: new Map(),
       characters: new Map(),
       characterConfig: { allowPlayerCreate: true, allowOwnerEdit: true },
       characterImageBytes: 0,
       imageBytes: 0,
       characterRevision: 0,
       handouts: new Map(),
-      handoutInstances: new Map(),
       presentedHandout: null,
       handoutImageBytes: 0,
       handoutRevision: 0,
@@ -2299,6 +2440,7 @@ httpServer.headersTimeout = 66_000;
       pendingJoins: new Map(),
       messages: [],
     };
+    applyMapState(room, firstMap.state);
     if (password) room.passwordHash = await scrypt(password, room.passwordSalt);
     const session = makeSession(room, name, 'mestre');
     room.masterMemberId = session.memberId;
@@ -2345,27 +2487,33 @@ httpServer.headersTimeout = 66_000;
 
   function acmExportArgs(room) {
     return {
-      background: room.background,
-      tokens: [...room.tokens.values()],
-      snapToGrid: room.snapToGrid,
-      cellSize: room.gridSpacing,
+      maps: eachMapState(room).map(({ map, state }) => ({
+        id: map.id,
+        name: map.name,
+        order: map.order,
+        background: state.background,
+        tokens: [...state.tokens.values()],
+        snapToGrid: state.snapToGrid,
+        cellSize: state.gridSpacing,
+        walls: state.walls,
+        doorsInteractive: state.doorsInteractive,
+        handoutInstances: [...state.handoutInstances.values()],
+        vision: {
+          fogEnabled: state.fog.enabled,
+          fogColor: state.fog.color,
+          fogOpacity: state.fog.opacity,
+          hiddenMask: state.fog.hiddenMask,
+          mistEnabled: state.mistEnabled,
+          mistOpacity: state.mistOpacity,
+          ambientMode: state.ambient.mode,
+          ambientLevel: state.ambient.level,
+        },
+      })),
+      activeMapId: room.activeMapId,
       diceButtons: room.diceButtons,
-      walls: room.walls,
-      doorsInteractive: room.doorsInteractive,
       characters: [...room.characters.values()],
       characterConfig: room.characterConfig,
       handouts: [...room.handouts.values()],
-      handoutInstances: [...room.handoutInstances.values()],
-      vision: {
-        fogEnabled: room.fog.enabled,
-        fogColor: room.fog.color,
-        fogOpacity: room.fog.opacity,
-        hiddenMask: room.fog.hiddenMask,
-        mistEnabled: room.mistEnabled,
-        mistOpacity: room.mistOpacity,
-        ambientMode: room.ambient.mode,
-        ambientLevel: room.ambient.level,
-      },
     };
   }
 
@@ -2392,6 +2540,93 @@ httpServer.headersTimeout = 66_000;
     return applyRestoredAcm(room, session, restored);
   }
 
+  // A single map travels as a normal ACM so it reuses the whole validated
+  // archive format. Characters, handouts and chat of the campaign stay out of
+  // the active-map switch; the archive carries the map's own state.
+  async function exportMapAcm(socketId, mapId) {
+    const socket = getSocket(socketId);
+    if (!socket) throw new Error('Conexão do Mestre inválida.');
+    const { room, session } = roomForSocket(socket);
+    requireMaster(session);
+    const args = acmExportArgs(room);
+    const map = args.maps.find((item) => item.id === mapId);
+    if (!map) throw new Error('Mapa não encontrado.');
+    args.maps = [map];
+    args.activeMapId = mapId;
+    const bytes = await acmWorkers.run({ type: 'export', args });
+    return Buffer.from(bytes);
+  }
+
+  async function importMapAcm(socketId, archive) {
+    const socket = getSocket(socketId);
+    if (!socket) throw new Error('Conexão do Mestre inválida.');
+    const { room, session } = roomForSocket(socket);
+    requireMaster(session);
+    if (!Buffer.isBuffer(archive) && !(archive instanceof Uint8Array)) throw new Error('Arquivo ACM inválido.');
+    if (archive.length > MAX_ARCHIVE_BYTES) throw new Error('O arquivo ACM excede 100 MiB.');
+    const restored = await acmWorkers.run({ type: 'import', archive: Uint8Array.from(archive) });
+    if (room.maps.size + restored.maps.length > MAX_MAPS) throw new Error(`A campanha permite até ${MAX_MAPS} mapas.`);
+    const membersByName = new Map();
+    for (const member of room.members.values()) {
+      if (member.role !== 'jogador') continue;
+      if (!membersByName.has(member.name)) membersByName.set(member.name, []);
+      membersByName.get(member.name).push(member);
+    }
+    const usedTokenIds = new Set([...eachMapState(room)].flatMap(({ state }) => [...state.tokens.keys()]));
+    const imported = [];
+    for (const source of restored.maps) {
+      // Fresh ids: importing the same archive twice must not collide.
+      const tokens = source.tokens.map((token) => {
+        let id = crypto.randomBytes(8).toString('hex');
+        while (usedTokenIds.has(id)) id = crypto.randomBytes(8).toString('hex');
+        usedTokenIds.add(id);
+        return { ...token, id };
+      });
+      const placed = placeRestoredTokens(room, tokens, source.snapToGrid, membersByName);
+      for (const token of placed) {
+        if (token.image) room.tokenImageBytes += Buffer.byteLength(token.image.slice(token.image.indexOf(',') + 1), 'base64');
+      }
+      const handoutInstances = new Map();
+      for (const instance of source.handoutInstances) {
+        // Instances of handouts that this campaign does not own are dropped.
+        if (!room.handouts.has(instance.handoutId)) continue;
+        const id = crypto.randomBytes(8).toString('hex');
+        handoutInstances.set(id, { ...instance, id });
+      }
+      const map = {
+        id: crypto.randomBytes(8).toString('hex'),
+        name: uniqueMapName(room, source.name),
+        order: nextMapOrder(room),
+        createdAt: Date.now(),
+        state: {
+          background: source.background,
+          snapToGrid: source.snapToGrid,
+          gridSpacing: source.cellSize,
+          fog: {
+            enabled: source.vision.fogEnabled,
+            hiddenMask: source.vision.hiddenMask,
+            color: source.vision.fogColor,
+            opacity: source.vision.fogOpacity,
+          },
+          mistEnabled: source.vision.mistEnabled,
+          mistOpacity: source.vision.mistOpacity,
+          ambient: { mode: source.vision.ambientMode, level: source.vision.ambientLevel },
+          walls: source.walls.map((wall) => ({ ...wall })),
+          doorsInteractive: source.doorsInteractive,
+          tokens: new Map(placed.map((token) => [token.id, token])),
+          editHistory: { past: [], future: [] },
+          handoutInstances,
+        },
+      };
+      room.maps.set(map.id, map);
+      imported.push({ id: map.id, name: map.name });
+    }
+    room.mapsRevision += 1;
+    syncAssets(room);
+    broadcastRoom(room);
+    return { maps: imported, activeMapId: room.activeMapId };
+  }
+
   function applyRestoredAcm(room, session, restored) {
     const membersByName = new Map();
     for (const member of room.members.values()) {
@@ -2399,52 +2634,43 @@ httpServer.headersTimeout = 66_000;
       if (!membersByName.has(member.name)) membersByName.set(member.name, []);
       membersByName.get(member.name).push(member);
     }
-    const tokens = restored.tokens.map((token) => {
-      const owners = membersByName.get(token.ownerName) || [];
-      const owner = owners.length === 1 ? owners[0] : room.members.get(room.masterMemberId);
-      return {
-        ...token,
-        ...cellPoint({ x: token.x, y: token.y }, restored.snapToGrid, token.size),
-        ownerId: owner.memberId,
-        ownerName: owner.name,
-      };
-    });
-    // Legacy ACMs may have stacked tokens from when collision was optional.
-    // Separate them deterministically instead of refusing the archive.
-    const placed = [];
-    for (const token of tokens) {
-      let candidate = { ...token };
-      let attempts = 0;
-      while (placed.some((other) => tokensOverlap(candidate, other)) && attempts < 400) {
-        attempts += 1;
-        const ring = Math.ceil(Math.sqrt(attempts));
-        const angle = attempts * 2.399963229728653;
-        candidate = {
-          ...token,
-          ...cellPoint({ x: token.x + Math.cos(angle) * ring, y: token.y + Math.sin(angle) * ring }, restored.snapToGrid, token.size),
-        };
-      }
-      placed.push(candidate);
+    // The full archive is validated before this atomic replacement: rebuild
+    // every environment with its own tokens, walls, Fog and lighting.
+    const restoredMaps = new Map();
+    for (const map of restored.maps) {
+      const placed = placeRestoredTokens(room, map.tokens, map.snapToGrid, membersByName);
+      restoredMaps.set(map.id, {
+        id: map.id,
+        name: map.name,
+        order: map.order,
+        createdAt: Date.now(),
+        state: {
+          background: map.background,
+          snapToGrid: map.snapToGrid,
+          gridSpacing: map.cellSize,
+          fog: {
+            enabled: map.vision.fogEnabled,
+            hiddenMask: map.vision.hiddenMask,
+            color: map.vision.fogColor,
+            opacity: map.vision.fogOpacity,
+          },
+          mistEnabled: map.vision.mistEnabled,
+          mistOpacity: map.vision.mistOpacity,
+          ambient: { mode: map.vision.ambientMode, level: map.vision.ambientLevel },
+          walls: map.walls.map((wall) => ({ ...wall })),
+          doorsInteractive: map.doorsInteractive,
+          tokens: new Map(placed.map((token) => [token.id, token])),
+          editHistory: { past: [], future: [] },
+          handoutInstances: new Map(map.handoutInstances.map((instance) => [instance.id, { ...instance }])),
+        },
+      });
     }
-    // The full archive is validated before this atomic replacement.
-    room.background = restored.background;
-    room.tokens = new Map(placed.map((token) => [token.id, token]));
+    room.maps = restoredMaps;
+    room.activeMapId = restoredMaps.has(restored.activeMapId) ? restored.activeMapId : [...restoredMaps.keys()][0];
+    applyMapState(room, room.maps.get(room.activeMapId).state);
+    room.mapsRevision += 1;
     room.tokenImageBytes = restored.tokenImageBytes;
-    room.snapToGrid = restored.snapToGrid;
-    room.gridSpacing = restored.cellSize;
     room.diceButtons = restored.diceButtons;
-    room.fog = {
-      enabled: restored.vision.fogEnabled,
-      hiddenMask: restored.vision.hiddenMask,
-      color: restored.vision.fogColor,
-      opacity: restored.vision.fogOpacity,
-    };
-    room.mistEnabled = restored.vision.mistEnabled;
-    room.mistOpacity = restored.vision.mistOpacity;
-    room.ambient = { mode: restored.vision.ambientMode, level: restored.vision.ambientLevel };
-    room.walls = restored.walls.map((wall) => ({ ...wall }));
-    room.doorsInteractive = restored.doorsInteractive;
-    room.editHistory = { past: [], future: [] };
     const characters = new Map();
     for (const character of restored.characters) {
       const owners = character.ownerName ? (membersByName.get(character.ownerName) || []) : [];
@@ -2457,8 +2683,9 @@ httpServer.headersTimeout = 66_000;
         updatedAt: Date.now(),
       });
     }
+    const allTokenIds = new Set([...restoredMaps.values()].flatMap((map) => [...map.state.tokens.keys()]));
     for (const character of characters.values()) {
-      if (character.tokenId && !room.tokens.has(character.tokenId)) character.tokenId = null;
+      if (character.tokenId && !allTokenIds.has(character.tokenId)) character.tokenId = null;
     }
     room.characters = characters;
     recomputeCharacterImageBytes(room);
@@ -2467,7 +2694,6 @@ httpServer.headersTimeout = 66_000;
     room.handouts = new Map(restored.handouts.map((handout) => [handout.id, {
       ...handout, createdAt: Date.now(), updatedAt: Date.now(),
     }]));
-    room.handoutInstances = new Map(restored.handoutInstances.map((instance) => [instance.id, { ...instance }]));
     room.presentedHandout = null;
     room.handoutImageBytes = [...room.handouts.values()].reduce((sum, handout) => (
       sum + (handout.image ? Buffer.byteLength(handout.image.slice(handout.image.indexOf(',') + 1), 'base64') : 0)
@@ -2532,6 +2758,8 @@ httpServer.headersTimeout = 66_000;
     getSocket,
     exportAcm,
     importAcm,
+    exportMapAcm,
+    importMapAcm,
     getConnectionInfo: connectionInfo,
     startTunnel: () => tunnel.start(),
     stopTunnel: () => tunnel.stop(),
